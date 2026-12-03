@@ -25,6 +25,26 @@ from utils import (
 )
 
 FLATHUB_API_BASE = "https://flathub.org/api/v2"
+FLATHUB_ICON_BASE = "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128"
+APPSTREAM_INDEX_VERSION = "2"
+
+
+def resolve_local_appstream_icon(app_id: str) -> str:
+    """Resolve local AppStream cached icon PNG path if available on disk."""
+    if not app_id or not validate_app_id(app_id):
+        return ""
+    roots = [
+        "/var/lib/flatpak/appstream",
+        os.path.expanduser("~/.local/share/flatpak/appstream"),
+    ]
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for size_dir in ("128x128", "64x64"):
+            for match in glob.glob(os.path.join(root, "*", "x86_64", "active", "icons", size_dir, f"{app_id}.png")):
+                if os.path.isfile(match):
+                    return match
+    return ""
 
 CATEGORY_MAP = {
     "Network": "Network",
@@ -219,7 +239,13 @@ class FlatpakBackend:
 
         newest_mtime = max(os.path.getmtime(p) for p in paths)
         prev_mtime = self.db.get_kv("appstream_mtime", "0")
-        if not force and str(int(newest_mtime)) == prev_mtime and self.db.count_apps() > 25:
+        prev_ver = self.db.get_kv("appstream_idx_ver", "0")
+        if (
+            not force
+            and str(int(newest_mtime)) == prev_mtime
+            and prev_ver == APPSTREAM_INDEX_VERSION
+            and self.db.count_apps() > 25
+        ):
             return 0
 
         batch: list[dict[str, Any]] = []
@@ -251,9 +277,12 @@ class FlatpakBackend:
 
                         name = ""
                         name_ar = ""
+                        search_terms: list[str] = []
                         for n_el in elem.findall("name"):
                             lang = n_el.attrib.get("{http://www.w3.org/XML/1998/namespace}lang", "")
                             txt = (n_el.text or "").strip()
+                            if txt:
+                                search_terms.append(txt)
                             if not lang and not name:
                                 name = txt
                             elif lang.startswith("ar") and not name_ar:
@@ -264,10 +293,17 @@ class FlatpakBackend:
                         for s_el in elem.findall("summary"):
                             lang = s_el.attrib.get("{http://www.w3.org/XML/1998/namespace}lang", "")
                             txt = (s_el.text or "").strip()
+                            if txt:
+                                search_terms.append(txt)
                             if not lang and not summary:
                                 summary = txt
                             elif lang.startswith("ar") and not summary_ar:
                                 summary_ar = txt
+
+                        for kw_el in elem.findall("keywords/keyword"):
+                            kw_txt = (kw_el.text or "").strip()
+                            if kw_txt:
+                                search_terms.append(kw_txt)
 
                         desc_parts: list[str] = []
                         desc_el = elem.find("description")
@@ -304,6 +340,13 @@ class FlatpakBackend:
                                 icon_url = itxt
                             elif itype == "stock" and itxt and icon_name == app_id:
                                 icon_name = itxt
+
+                        if not icon_name.startswith("/"):
+                            resolved_ic = resolve_local_appstream_icon(app_id)
+                            if resolved_ic:
+                                icon_name = resolved_ic
+                        if not icon_url:
+                            icon_url = f"{FLATHUB_ICON_BASE}/{app_id}.png"
 
                         screenshots: list[str] = []
                         for sc in elem.findall("screenshots/screenshot"):
@@ -369,6 +412,7 @@ class FlatpakBackend:
                                 "screenshots": screenshots[:6],
                                 "releases": releases,
                                 "sandbox_level": "strict",
+                                "search_terms": search_terms,
                             }
                         )
                         elem.clear()
@@ -383,6 +427,7 @@ class FlatpakBackend:
             total += self.db.upsert_apps(batch)
 
         self.db.set_kv("appstream_mtime", str(int(newest_mtime)))
+        self.db.set_kv("appstream_idx_ver", APPSTREAM_INDEX_VERSION)
         return total
 
     def _flathub_request(
@@ -443,6 +488,8 @@ class FlatpakBackend:
             cat = cats[0] if cats else "Utility"
             verified = bool(h.get("verification_verified"))
             rank = max(1, base_rank - idx * 10 + (50 if verified else 0)) if base_rank > 0 else 0
+            local_icon = resolve_local_appstream_icon(app_id) or app_id
+            icon_url = str(h.get("icon") or "") or f"{FLATHUB_ICON_BASE}/{app_id}.png"
             apps.append(
                 {
                     "id": app_id,
@@ -452,8 +499,8 @@ class FlatpakBackend:
                     "developer": str(h.get("developer_name") or ""),
                     "category": cat,
                     "categories": cats or [cat],
-                    "icon": app_id,
-                    "icon_url": str(h.get("icon") or ""),
+                    "icon": local_icon,
+                    "icon_url": icon_url,
                     "source_label": "Flathub",
                     "verified": verified,
                     "popular": mark_popular,
@@ -462,39 +509,43 @@ class FlatpakBackend:
             )
         return apps
 
-    def sync_popular_from_api(self, limit: int = 30) -> list[dict[str, Any]]:
-        """Fetch popular & trending apps from Flathub API v2 and merge popularity ranks into SQLite."""
+    def sync_popular_from_api(self, limit: int = 200) -> list[dict[str, Any]]:
+        """Fetch popular, trending, and top category collections from Flathub API v2."""
         collected: list[dict[str, Any]] = []
-        for endpoint, cache_key, base_rank in (
-            (f"/collection/popular?page=1&per_page={int(limit)}", f"flathub:popular:{limit}", 10000),
-            (f"/collection/trending?page=1&per_page={int(limit)}", f"flathub:trending:{limit}", 7000),
+        for endpoint, cache_key, base_rank, mark_pop in (
+            (f"/collection/popular?page=1&per_page={int(limit)}", f"flathub:popular:{limit}", 12000, True),
+            ("/collection/trending?page=1&per_page=100", "flathub:trending:100", 8500, True),
         ):
             try:
                 data = self._flathub_request(endpoint, cache_key=cache_key)
                 hits = data.get("hits", []) if isinstance(data, dict) else []
-                apps = self._hits_to_apps(hits, base_rank=base_rank, mark_popular=True)
+                apps = self._hits_to_apps(hits, base_rank=base_rank, mark_popular=mark_pop)
                 if apps:
                     self.db.upsert_apps(apps)
-                    if base_rank == 10000:
+                    if base_rank == 12000:
                         collected = apps
             except Exception:
                 continue
+
+        # Also sync sub-category popularity so AudioVideo/Graphics/Office/Development rank top apps first
+        for cat in ("AudioVideo", "Graphics", "Office", "Development", "Network", "Game", "Utility", "System"):
+            self.sync_category_from_api(cat, limit=60)
 
         if collected:
             return collected
         return self.db.list_apps(backend="flatpak", popular_only=True, limit=limit)
 
-    def sync_category_from_api(self, category: str, limit: int = 30) -> list[dict[str, Any]]:
+    def sync_category_from_api(self, category: str, limit: int = 60) -> list[dict[str, Any]]:
         """Fetch top apps for a Flathub category so 'Most Popular' sorts by true popularity."""
         if not category or category == "All":
-            return self.sync_popular_from_api(limit=limit)
+            return self.sync_popular_from_api(limit=200)
         try:
             data = self._flathub_request(
                 f"/collection/category/{category}?page=1&per_page={int(limit)}",
                 cache_key=f"flathub:cat:{category}:{limit}",
             )
             hits = data.get("hits", []) if isinstance(data, dict) else []
-            apps = self._hits_to_apps(hits, base_rank=6000, mark_popular=False)
+            apps = self._hits_to_apps(hits, base_rank=7000, mark_popular=False)
             if apps:
                 self.db.upsert_apps(apps)
             return apps

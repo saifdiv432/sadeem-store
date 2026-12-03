@@ -33,12 +33,14 @@ class DetailsPage(Adw.NavigationPage):
         on_update: Callable[[dict[str, Any]], None],
         on_uninstall: Callable[[dict[str, Any]], None],
         on_launch: Callable[[dict[str, Any]], None],
+        on_open_settings: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         super().__init__(title="")
         self.on_install = on_install
         self.on_update = on_update
         self.on_uninstall = on_uninstall
         self.on_launch = on_launch
+        self.on_open_settings = on_open_settings
         self._app: Optional[dict[str, Any]] = None
 
         toolbar = Adw.ToolbarView()
@@ -115,8 +117,16 @@ class DetailsPage(Adw.NavigationPage):
             sys_badge.add_css_class("sadeem-state-installed")
             actions.append(sys_badge)
 
-            exec_path = str(app.get("exec") or "")
-            if exec_path and os.path.isfile(exec_path):
+            meta = app.get("metadata") or {}
+            comp_type = str(app.get("component_type") or meta.get("component_type") or "app")
+            runnable = app.get("runnable") if "runnable" in app else meta.get("runnable", True)
+            exec_path = str(app.get("exec") or meta.get("exec") or "")
+            if comp_type == "extension" and self.on_open_settings is not None:
+                cfg_btn = Gtk.Button(label=t("btn_settings"))
+                cfg_btn.add_css_class("sadeem-install-btn")
+                cfg_btn.connect("clicked", lambda _b, a=app: self.on_open_settings(a))
+                actions.append(cfg_btn)
+            elif runnable and exec_path and os.path.isfile(exec_path):
                 open_btn = Gtk.Button(label=t("btn_open"))
                 open_btn.add_css_class("sadeem-install-btn")
                 open_btn.connect("clicked", lambda _b, a=app: self.on_launch(a))

@@ -30,15 +30,17 @@ from app import load_catalog, seed_catalog_into_db
 from backends.distrobox_backend import DistroboxBackend
 from backends.drivers_backend import DriversBackend, parse_lspci_mm_line, validate_rpm_package_names
 from backends.flatpak_backend import (
+    FlatpakBackend,
     parse_flatpak_permissions,
     parse_flatpak_progress_line,
     parse_size_to_bytes,
+    resolve_local_appstream_icon,
 )
 from backends.github_backend import GitHubBackend
 from backends.queue_manager import QueueManager, QueueTask, TaskContext
 from backends.system_backend import SystemBackend
-from db import StoreDB
-from i18n import TRANSLATIONS, set_lang, t
+from db import StoreDB, normalize_search_text
+from i18n import SUPPORTED_LANGS, TRANSLATIONS, set_lang, t
 from utils import (
     ArchiveSecurityError,
     DownloadIntegrityError,
@@ -100,17 +102,60 @@ class TestCatalogAndI18n(unittest.TestCase):
         self.assertEqual(ext_by_id["misterDM"]["backend"], "github")
         self.assertEqual(ext_by_id["zapfast"]["backend"], "github")
 
-    def test_i18n_ar_en_parity(self):
+    def test_i18n_all_10_languages_parity(self):
+        expected_10 = ("en", "ar", "fr", "es", "de", "tr", "ru", "pt", "it", "zh")
+        self.assertEqual(tuple(SUPPORTED_LANGS), expected_10)
         en_keys = set(TRANSLATIONS["en"].keys())
-        ar_keys = set(TRANSLATIONS["ar"].keys())
-        self.assertEqual(en_keys, ar_keys)
-        for lang in ("en", "ar"):
+        for lang in expected_10:
+            self.assertIn(lang, TRANSLATIONS)
+            self.assertEqual(set(TRANSLATIONS[lang].keys()), en_keys, f"Key mismatch in {lang}")
             for k, v in TRANSLATIONS[lang].items():
                 self.assertTrue(isinstance(v, str) and bool(v.strip()), f"{lang}.{k} empty")
         set_lang("ar")
         self.assertEqual(t("app_title"), "متجر سديم")
+        set_lang("fr")
+        self.assertEqual(t("app_title"), "Boutique Sadeem")
         set_lang("en")
         self.assertEqual(t("app_title"), "Sadeem Store")
+
+    def test_embedded_and_appstream_icons_for_catalog(self):
+        cat = load_catalog()
+        icons_dir = os.path.join(SHARE_DIR, "icons")
+        for key in ("third_party_apps", "distrobox_apps"):
+            for app in cat[key]:
+                emb = app.get("embedded_icon")
+                if emb:
+                    self.assertTrue(
+                        os.path.isfile(os.path.join(icons_dir, emb)),
+                        f"Missing embedded SVG icon: {emb}",
+                    )
+        # When local AppStream cache exists on system, verify featured Flatpaks resolve to real PNGs
+        if os.path.isdir("/var/lib/flatpak/appstream/flathub/x86_64/active/icons/128x128"):
+            with tempfile.TemporaryDirectory() as tmp:
+                db = StoreDB(os.path.join(tmp, "icons.db"))
+                try:
+                    seed_catalog_into_db(db, cat)
+                    for fp_id in (
+                        "org.blender.Blender",
+                        "com.obsproject.Studio",
+                        "org.localsend.localsend_app",
+                        "md.obsidian.Obsidian",
+                        "org.kde.krita",
+                    ):
+                        resolved = resolve_local_appstream_icon(fp_id)
+                        self.assertTrue(os.path.isfile(resolved), f"Missing AppStream icon for {fp_id}")
+                        doc = db.get_app(fp_id)
+                        self.assertTrue(doc and os.path.isfile(doc["icon"]), f"DB icon missing for {fp_id}")
+                finally:
+                    db.close()
+
+    def test_gnome_extensions_have_settings_cmd(self):
+        cat = load_catalog()
+        by_id = {a["id"]: a for a in cat["sadeem_apps"]}
+        for ext_id, tab in (("sadeem-bar", "--tab=bar"), ("sadeem-menu", "--tab=menu")):
+            self.assertEqual(by_id[ext_id].get("component_type"), "extension")
+            self.assertFalse(by_id[ext_id].get("runnable"))
+            self.assertIn(tab, by_id[ext_id].get("settings_cmd", []))
 
 
 class TestSQLiteFTS5(unittest.TestCase):
@@ -131,8 +176,18 @@ class TestSQLiteFTS5(unittest.TestCase):
                 res_mdm = db.search_apps("Mister", backend="github", verified_only=True)
                 self.assertTrue(any(r["id"] == "misterDM" for r in res_mdm))
 
-                res_rumman = db.search_apps("رمان") if db.search_apps("رمان") else db.search_apps("Rumman")
+                res_rumman = db.search_apps("رمان")
                 self.assertTrue(any(r["id"] == "rumman" for r in res_rumman))
+
+                # Arabic normalization & exact Arabic name search ("مدير الامتدادات", "مدير الإمتدادات", "الامتدادات", "فيرفكس")
+                self.assertEqual(normalize_search_text("الإمتدادات السريعة"), "الامتدادات السريعه")
+                for ar_q in ("مدير الامتدادات", "مدير الإمتدادات", "الامتدادات"):
+                    hits = db.search_apps(ar_q)
+                    self.assertTrue(
+                        any(r["id"] == "com.mattjakeman.ExtensionManager" for r in hits),
+                        f"Expected ExtensionManager for Arabic query {ar_q!r}",
+                    )
+                self.assertTrue(any(r["id"] == "org.mozilla.firefox" for r in db.search_apps("فيرفكس")))
 
                 db.set_etag("gh:test", '"abc123"', {"tag_name": "v1.0.0"})
                 etag, payload, ts = db.get_etag("gh:test")
@@ -185,6 +240,20 @@ class TestSQLiteFTS5(unittest.TestCase):
                 rows = db.list_apps(category="AudioVideo", limit=10)
                 ids = [r["id"] for r in rows]
                 self.assertEqual(ids[:2], ["com.obsproject.Studio", "org.videolan.VLC"])
+
+                # Sub-category popularity check across seeded catalog (Graphics, Office, Development)
+                seed_catalog_into_db(db, load_catalog())
+                db.upsert_apps(
+                    [
+                        {"id": "com.obscure.SixFiveZeroTwo", "backend": "flatpak", "name": "65C02 SIM", "category": "Development", "popularity_rank": 0},
+                        {"id": "org.aaa.AlphaPaint", "backend": "flatpak", "name": "AAA Paint", "category": "Graphics", "popularity_rank": 0},
+                    ]
+                )
+                gfx_ids = [r["id"] for r in db.list_apps(category="Graphics", limit=5)]
+                dev_ids = [r["id"] for r in db.list_apps(category="Development", limit=5)]
+                self.assertIn("org.blender.Blender", gfx_ids[:3])
+                self.assertIn("org.gimp.GIMP", gfx_ids[:3])
+                self.assertIn("com.visualstudio.code", dev_ids[:3])
             finally:
                 db.close()
 

@@ -15,10 +15,13 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, GdkPixbuf, GLib, Gtk, Pango
 
+from backends.flatpak_backend import FLATHUB_ICON_BASE, resolve_local_appstream_icon
 from i18n import localize_field, t
 from utils import USER_AGENT, atomic_write_bytes
 
 MEDIA_CACHE_DIR = os.path.expanduser("~/.cache/sadeem-store/media")
+ICON_CACHE_DIR = os.path.expanduser("~/.cache/sadeem-store/icons")
+EMBEDDED_ICONS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "icons"))
 
 SADEEM_STORE_CSS = """
 .sadeem-gradient-badge {
@@ -214,13 +217,21 @@ def safe_icon_name(candidates: list[str]) -> str:
     return candidates[-1] if candidates else "application-x-executable-symbolic"
 
 
-def load_image_async(url: str, target_image: Gtk.Image, width: int, height: int) -> None:
+def load_image_async(
+    url: str,
+    target_image: Gtk.Image,
+    width: int,
+    height: int,
+    *,
+    cache_dir: str = MEDIA_CACHE_DIR,
+) -> None:
     """Download and cache an image URL in background and set it on target_image safely."""
     if not url or not (url.startswith("https://") or url.startswith("http://")):
         return
-    os.makedirs(MEDIA_CACHE_DIR, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)
     digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
-    cache_path = os.path.join(MEDIA_CACHE_DIR, f"{digest}.img")
+    ext = ".svg" if url.lower().split("?", 1)[0].endswith(".svg") else ".img"
+    cache_path = os.path.join(cache_dir, f"{digest}{ext}")
 
     def _apply_file(path: str) -> bool:
         try:
@@ -250,34 +261,66 @@ def load_image_async(url: str, target_image: Gtk.Image, width: int, height: int)
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def _load_pixbuf_into_image(path: str, img: Gtk.Image, size: int) -> bool:
+    try:
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
+        img.set_from_paintable(Gdk.Texture.new_for_pixbuf(pb))
+        return True
+    except Exception:
+        return False
+
+
 def build_app_icon(app: dict[str, Any], size: int = 48) -> Gtk.Image:
-    """Build a Gtk.Image from local AppStream icon file, theme icon, or remote icon_url."""
+    """Build a Gtk.Image from AppStream icon, embedded SVG, theme icon, or cached remote icon_url."""
     img = Gtk.Image()
     img.set_pixel_size(size)
+    app_id = str(app.get("id") or "").strip()
+    backend = str(app.get("backend") or "flatpak")
+    meta = app.get("metadata") or {}
     icon_val = str(app.get("icon") or "").strip()
-    fallback = str(app.get("fallback_icon") or "application-x-executable-symbolic")
+    fallback = str(app.get("fallback_icon") or meta.get("fallback_icon") or "application-x-executable-symbolic")
 
-    if icon_val and os.path.isfile(icon_val):
-        try:
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(icon_val, size, size, True)
-            img.set_from_paintable(Gdk.Texture.new_for_pixbuf(pb))
+    # 1. Explicit file path
+    if icon_val and os.path.isfile(icon_val) and _load_pixbuf_into_image(icon_val, img, size):
+        return img
+
+    # 2. Local AppStream cached PNG for Flatpak apps
+    if backend == "flatpak" and app_id:
+        as_icon = resolve_local_appstream_icon(app_id)
+        if as_icon and _load_pixbuf_into_image(as_icon, img, size):
             return img
-        except Exception:
-            pass
 
+    # 3. Embedded SVG fallback in usr/share/sadeem-store/icons/
+    embedded = str(app.get("embedded_icon") or meta.get("embedded_icon") or "").strip()
+    embedded_path = os.path.join(EMBEDDED_ICONS_DIR, embedded) if embedded else ""
+    if not (embedded_path and os.path.isfile(embedded_path)) and app_id:
+        cand_svg = os.path.join(EMBEDDED_ICONS_DIR, f"{app_id}.svg")
+        if os.path.isfile(cand_svg):
+            embedded_path = cand_svg
+
+    # 4. System IconTheme lookup
     display = Gdk.Display.get_default()
     chosen = ""
     if display is not None:
         theme = Gtk.IconTheme.get_for_display(display)
-        for cand in (icon_val, str(app.get("id") or ""), fallback, "application-x-executable-symbolic"):
+        for cand in (icon_val, app_id):
             if cand and theme.has_icon(cand):
                 chosen = cand
                 break
-    img.set_from_icon_name(chosen or fallback)
 
+    if chosen:
+        img.set_from_icon_name(chosen)
+    elif embedded_path and os.path.isfile(embedded_path) and _load_pixbuf_into_image(embedded_path, img, size):
+        pass
+    else:
+        img.set_from_icon_name(fallback)
+
+    # 5. Remote icon_url (cached in ~/.cache/sadeem-store/icons/)
     icon_url = str(app.get("icon_url") or "").strip()
-    if (not chosen or chosen == fallback) and icon_url:
-        load_image_async(icon_url, img, size, size)
+    if not icon_url and backend == "flatpak" and app_id and not chosen:
+        icon_url = f"{FLATHUB_ICON_BASE}/{app_id}.png"
+    if (not chosen) and icon_url:
+        load_image_async(icon_url, img, size, size, cache_dir=ICON_CACHE_DIR)
     return img
 
 

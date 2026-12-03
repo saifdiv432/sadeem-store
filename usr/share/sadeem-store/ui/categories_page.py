@@ -98,7 +98,7 @@ class CategoriesPage(Gtk.ScrolledWindow):
         self._flow = Gtk.FlowBox()
         self._flow.set_selection_mode(Gtk.SelectionMode.NONE)
         self._flow.set_homogeneous(True)
-        self._flow.set_min_children_per_line(1)
+        self._flow.set_min_children_per_line(2)
         self._flow.set_max_children_per_line(2)
         self._flow.set_row_spacing(12)
         self._flow.set_column_spacing(12)

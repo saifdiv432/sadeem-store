@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Lightweight SQLite + FTS5 local cache for Sadeem Store (zero background daemon)."""
+"""Lightweight SQLite + FTS5 local cache with Arabic/multilingual normalization."""
 
 from __future__ import annotations
 
@@ -13,13 +13,54 @@ from typing import Any, Optional
 
 DEFAULT_DB_PATH = os.path.expanduser("~/.cache/sadeem-store/store.db")
 
+_AR_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
+_AR_ALEF_RE = re.compile(r"[أإآٱ]")
+
+
+def normalize_search_text(text: str) -> str:
+    """
+    Normalize Arabic & Latin text for forgiving FTS5 indexing and search:
+    - Strip Arabic diacritics/tatweel
+    - Normalize أ/إ/آ/ٱ -> ا, ة -> ه, ى -> ي
+    - Lowercase Latin characters
+    """
+    if not text or not isinstance(text, str):
+        return ""
+    s = _AR_DIACRITICS_RE.sub("", text)
+    s = _AR_ALEF_RE.sub("ا", s)
+    s = s.replace("ة", "ه").replace("ى", "ي")
+    return s.lower().strip()
+
 
 def _safe_fts_query(raw: str) -> str:
-    """Convert user search text into a safe FTS5 prefix query."""
-    tokens = re.findall(r"[\w\u0600-\u06FF]+", raw or "")
+    """Convert normalized user search text into a safe FTS5 prefix query."""
+    norm = normalize_search_text(raw)
+    tokens = re.findall(r"[\w\u0600-\u06FF]+", norm)
     if not tokens:
         return ""
     return " ".join(f'"{tok}"*' for tok in tokens[:8])
+
+
+def _build_search_blob(app: dict[str, Any]) -> str:
+    parts: list[str] = [
+        str(app.get("id") or ""),
+        str(app.get("name") or ""),
+        str(app.get("name_ar") or ""),
+        str(app.get("summary") or ""),
+        str(app.get("summary_ar") or ""),
+        str(app.get("description") or ""),
+        str(app.get("description_ar") or ""),
+        str(app.get("developer") or ""),
+        str(app.get("category") or ""),
+    ]
+    for list_key in ("categories", "keywords", "search_terms"):
+        vals = app.get(list_key)
+        if isinstance(vals, list):
+            parts.extend(str(v) for v in vals if v)
+    raw_blob = " ".join(p for p in parts if p)
+    norm_blob = normalize_search_text(raw_blob)
+    # Include both raw lower and normalized forms so exact + normalized matches hit
+    return f"{raw_blob.lower()} {norm_blob}".strip()
 
 
 class StoreDB:
@@ -72,21 +113,8 @@ class StoreDB:
                 screenshots_json TEXT DEFAULT '[]',
                 releases_json TEXT DEFAULT '[]',
                 metadata_json TEXT DEFAULT '{}',
+                search_blob TEXT DEFAULT '',
                 updated_at REAL DEFAULT 0
-            );
-
-            CREATE VIRTUAL TABLE IF NOT EXISTS apps_fts USING fts5(
-                id UNINDEXED,
-                name,
-                name_ar,
-                summary,
-                summary_ar,
-                description,
-                description_ar,
-                category,
-                developer,
-                backend,
-                tokenize='unicode61'
             );
 
             CREATE TABLE IF NOT EXISTS etags (
@@ -102,13 +130,60 @@ class StoreDB:
             );
             """
         )
-        # Migrate existing Stage 1 databases smoothly
-        cols = {
-            row["name"]
-            for row in self._conn.execute("PRAGMA table_info(apps)").fetchall()
-        }
+
+        # Migrate older databases smoothly
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(apps)").fetchall()}
         if "popularity_rank" not in cols:
             self._conn.execute("ALTER TABLE apps ADD COLUMN popularity_rank INTEGER DEFAULT 0")
+        if "search_blob" not in cols:
+            self._conn.execute("ALTER TABLE apps ADD COLUMN search_blob TEXT DEFAULT ''")
+
+        fts_cols = []
+        try:
+            fts_cols = [row["name"] for row in self._conn.execute("PRAGMA table_info(apps_fts)").fetchall()]
+        except Exception:
+            fts_cols = []
+
+        if "search_blob" not in fts_cols:
+            self._conn.execute("DROP TABLE IF EXISTS apps_fts")
+            self._conn.execute(
+                """
+                CREATE VIRTUAL TABLE apps_fts USING fts5(
+                    id UNINDEXED,
+                    name,
+                    name_ar,
+                    summary,
+                    summary_ar,
+                    description,
+                    description_ar,
+                    category,
+                    developer,
+                    backend,
+                    search_blob,
+                    tokenize='unicode61'
+                )
+                """
+            )
+            # Backfill existing rows into rebuilt FTS5 table
+            existing = self._conn.execute("SELECT * FROM apps").fetchall()
+            for row in existing:
+                d = self._row_to_dict(row)
+                blob = d.get("search_blob") or _build_search_blob(d)
+                self._conn.execute("UPDATE apps SET search_blob = ? WHERE id = ?", (blob, d["id"]))
+                self._conn.execute(
+                    """
+                    INSERT INTO apps_fts (
+                        id, name, name_ar, summary, summary_ar,
+                        description, description_ar, category, developer, backend, search_blob
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        d["id"], d["name"], d["name_ar"], d["summary"], d["summary_ar"],
+                        d["description"], d["description_ar"], d["category"], d["developer"],
+                        d["backend"], blob,
+                    ),
+                )
+
         self._conn.commit()
 
     def close(self) -> None:
@@ -139,7 +214,7 @@ class StoreDB:
         return d
 
     def upsert_apps(self, apps: list[dict[str, Any]]) -> int:
-        """Insert or update apps and synchronize the FTS5 index atomically."""
+        """Insert or update apps and synchronize the normalized FTS5 index atomically."""
         if not apps:
             return 0
         now = time.time()
@@ -181,6 +256,37 @@ class StoreDB:
                 metadata_json = json.dumps(app.get("metadata") or {}, ensure_ascii=False)
                 updated_at = float(app.get("updated_at") or now)
 
+                # Merge existing search terms/fields if row already exists so catalog Arabic names are never lost
+                prev = cur.execute(
+                    "SELECT name_ar, summary_ar, search_blob, icon FROM apps WHERE id = ?",
+                    (app_id,),
+                ).fetchone()
+                if prev:
+                    if not name_ar and prev["name_ar"]:
+                        name_ar = str(prev["name_ar"])
+                    if not summary_ar and prev["summary_ar"]:
+                        summary_ar = str(prev["summary_ar"])
+                    # Preserve an existing local file path icon if incoming icon is just an app ID
+                    prev_icon = str(prev["icon"] or "")
+                    if prev_icon.startswith("/") and os.path.isfile(prev_icon) and not icon.startswith("/"):
+                        icon = prev_icon
+
+                search_blob = _build_search_blob(
+                    {
+                        **app,
+                        "name": name,
+                        "name_ar": name_ar,
+                        "summary": summary,
+                        "summary_ar": summary_ar,
+                    }
+                )
+                if prev and prev["search_blob"]:
+                    prev_tokens = set(str(prev["search_blob"]).split())
+                    new_tokens = search_blob.split()
+                    extra = [tok for tok in prev_tokens if tok not in new_tokens]
+                    if extra:
+                        search_blob = f"{search_blob} {' '.join(extra[:120])}".strip()
+
                 cur.execute(
                     """
                     INSERT INTO apps (
@@ -190,8 +296,8 @@ class StoreDB:
                         homepage, repo, repo_url, verified, featured, sadeem_pick,
                         popular, popularity_rank, install_size, download_size, sandbox_level,
                         permissions_json, screenshots_json, releases_json,
-                        metadata_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        metadata_json, search_blob, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         backend=excluded.backend,
                         name=excluded.name,
@@ -223,6 +329,7 @@ class StoreDB:
                         screenshots_json=CASE WHEN excluded.screenshots_json != '[]' THEN excluded.screenshots_json ELSE apps.screenshots_json END,
                         releases_json=CASE WHEN excluded.releases_json != '[]' THEN excluded.releases_json ELSE apps.releases_json END,
                         metadata_json=CASE WHEN excluded.metadata_json != '{}' THEN excluded.metadata_json ELSE apps.metadata_json END,
+                        search_blob=excluded.search_blob,
                         updated_at=excluded.updated_at
                     """,
                     (
@@ -232,7 +339,7 @@ class StoreDB:
                         homepage, repo, repo_url, verified, featured, sadeem_pick,
                         popular, popularity_rank, install_size, download_size, sandbox_level,
                         permissions_json, screenshots_json, releases_json,
-                        metadata_json, updated_at,
+                        metadata_json, search_blob, updated_at,
                     ),
                 )
                 cur.execute("DELETE FROM apps_fts WHERE id = ?", (app_id,))
@@ -240,12 +347,12 @@ class StoreDB:
                     """
                     INSERT INTO apps_fts (
                         id, name, name_ar, summary, summary_ar,
-                        description, description_ar, category, developer, backend
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        description, description_ar, category, developer, backend, search_blob
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         app_id, name, name_ar, summary, summary_ar,
-                        description, description_ar, category, developer, backend,
+                        description, description_ar, category, developer, backend, search_blob,
                     ),
                 )
             self._conn.commit()
@@ -253,6 +360,8 @@ class StoreDB:
 
     def get_app(self, app_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute("SELECT * FROM apps WHERE id = ?", (app_id,)).fetchone()
             return self._row_to_dict(row) if row else None
 
@@ -292,6 +401,8 @@ class StoreDB:
         )
         params.append(limit)
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(sql, params).fetchall()
             return [self._row_to_dict(r) for r in rows]
 
@@ -304,7 +415,7 @@ class StoreDB:
         category: Optional[str] = None,
         limit: int = 80,
     ) -> list[dict[str, Any]]:
-        """Full-text FTS5 search across English & Arabic app metadata."""
+        """Full-text FTS5 search with Arabic normalization across all localized names/summaries."""
         fts_q = _safe_fts_query(query)
         if not fts_q:
             return self.list_apps(
@@ -327,22 +438,51 @@ class StoreDB:
             SELECT a.* FROM apps a
             JOIN apps_fts f ON a.id = f.id
             WHERE {' AND '.join(clauses)}
-            ORDER BY bm25(apps_fts, 10.0, 10.0, 4.0, 4.0, 1.5, 1.5, 2.0, 2.0, 1.0),
+            ORDER BY bm25(apps_fts, 10.0, 10.0, 4.0, 4.0, 1.5, 1.5, 2.0, 2.0, 1.0, 6.0),
                      a.popularity_rank DESC, a.verified DESC, a.popular DESC
             LIMIT ?
         """
         params.append(limit)
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(sql, params).fetchall()
-            return [self._row_to_dict(r) for r in rows]
+            if rows:
+                return [self._row_to_dict(r) for r in rows]
+
+            # Fallback normalized LIKE match for partial/root Arabic queries
+            norm = normalize_search_text(query)
+            if not norm:
+                return []
+            like_clauses: list[str] = ["search_blob LIKE ?"]
+            like_params: list[Any] = [f"%{norm}%"]
+            if backend and backend != "all":
+                like_clauses.append("backend = ?")
+                like_params.append(backend)
+            if verified_only:
+                like_clauses.append("verified = 1")
+            if category and category != "All":
+                like_clauses.append("(category = ? OR categories_json LIKE ?)")
+                like_params.extend([category, f'%"{category}"%'])
+            like_params.append(limit)
+            rows2 = self._conn.execute(
+                f"SELECT * FROM apps WHERE {' AND '.join(like_clauses)} "
+                "ORDER BY popularity_rank DESC, verified DESC, name ASC LIMIT ?",
+                like_params,
+            ).fetchall()
+            return [self._row_to_dict(r) for r in rows2]
 
     def count_apps(self) -> int:
         with self._lock:
+            if self._closed:
+                return 0
             row = self._conn.execute("SELECT COUNT(*) AS c FROM apps").fetchone()
             return int(row["c"]) if row else 0
 
     def get_etag(self, cache_key: str) -> tuple[str, Any, float]:
         with self._lock:
+            if self._closed:
+                return "", None, 0.0
             row = self._conn.execute(
                 "SELECT etag, payload_json, updated_at FROM etags WHERE cache_key = ?",
                 (cache_key,),
@@ -377,6 +517,8 @@ class StoreDB:
 
     def get_kv(self, key: str, default: str = "") -> str:
         with self._lock:
+            if self._closed:
+                return default
             row = self._conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
             return str(row["value"]) if row else default
 

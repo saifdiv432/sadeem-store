@@ -28,6 +28,7 @@ class InstalledPage(Gtk.ScrolledWindow):
         on_show_permissions: Callable[[dict[str, Any]], None],
         on_uninstall_app: Callable[[dict[str, Any]], None],
         on_open_app_folder: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_open_settings: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         super().__init__()
         self.set_vexpand(True)
@@ -37,6 +38,7 @@ class InstalledPage(Gtk.ScrolledWindow):
         self.on_show_permissions = on_show_permissions
         self.on_uninstall_app = on_uninstall_app
         self.on_open_app_folder = on_open_app_folder
+        self.on_open_settings = on_open_settings
 
         clamp = Adw.Clamp()
         clamp.set_maximum_size(960)
@@ -119,10 +121,19 @@ class InstalledPage(Gtk.ScrolledWindow):
             suffix_box.set_valign(Gtk.Align.CENTER)
             suffix_box.append(build_source_badge(app))
 
-            open_btn = Gtk.Button(label=t("btn_open"))
-            open_btn.add_css_class("flat")
-            open_btn.connect("clicked", lambda _b, a=app: self.on_launch_app(a))
-            suffix_box.append(open_btn)
+            meta = app.get("metadata") or {}
+            comp_type = str(app.get("component_type") or meta.get("component_type") or "app")
+            runnable = app.get("runnable") if "runnable" in app else meta.get("runnable", True)
+            if comp_type == "extension" and self.on_open_settings is not None:
+                cfg_btn = Gtk.Button(label=t("btn_settings"))
+                cfg_btn.add_css_class("flat")
+                cfg_btn.connect("clicked", lambda _b, a=app: self.on_open_settings(a))
+                suffix_box.append(cfg_btn)
+            elif runnable:
+                open_btn = Gtk.Button(label=t("btn_open"))
+                open_btn.add_css_class("flat")
+                open_btn.connect("clicked", lambda _b, a=app: self.on_launch_app(a))
+                suffix_box.append(open_btn)
 
             # Show Permissions ONLY for Flatpak; show App Folder for user-space GitHub apps
             if backend == "flatpak":

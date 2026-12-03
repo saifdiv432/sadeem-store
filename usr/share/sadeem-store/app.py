@@ -18,12 +18,12 @@ from gi.repository import Adw, Gio, GLib, Gtk
 
 from backends.distrobox_backend import DistroboxBackend
 from backends.drivers_backend import DriversBackend
-from backends.flatpak_backend import FlatpakBackend
+from backends.flatpak_backend import FLATHUB_ICON_BASE, FlatpakBackend, resolve_local_appstream_icon
 from backends.github_backend import GitHubBackend
 from backends.queue_manager import QueueManager, QueueTask
 from backends.system_backend import SystemBackend
 from db import StoreDB
-from i18n import get_lang, is_rtl, localize_field, set_lang, t
+from i18n import is_rtl, localize_field, t
 from ui.categories_page import CategoriesPage
 from ui.details_page import DetailsPage
 from ui.drivers_page import DriversPage
@@ -46,14 +46,36 @@ def load_catalog(path: str = CATALOG_PATH) -> dict[str, Any]:
 
 
 def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str, Any]]:
-    """Load catalog.json entries into SQLite FTS5 cache and return all catalog items."""
+    """Load catalog.json entries into SQLite FTS5 cache and resolve local AppStream icons."""
     items: list[dict[str, Any]] = []
     for key in ("sadeem_apps", "third_party_apps", "distrobox_apps", "flathub_picks"):
         group = catalog.get(key) or []
         if isinstance(group, list):
             for entry in group:
-                if isinstance(entry, dict) and entry.get("id"):
-                    items.append(dict(entry))
+                if not isinstance(entry, dict) or not entry.get("id"):
+                    continue
+                item = dict(entry)
+                meta = dict(item.get("metadata") or {})
+                for extra_k in (
+                    "component_type",
+                    "runnable",
+                    "settings_cmd",
+                    "embedded_icon",
+                    "fallback_icon",
+                    "exec",
+                ):
+                    if extra_k in item:
+                        meta[extra_k] = item[extra_k]
+                item["metadata"] = meta
+
+                if item.get("backend") == "flatpak":
+                    as_icon = resolve_local_appstream_icon(str(item["id"]))
+                    if as_icon:
+                        item["icon"] = as_icon
+                    if not item.get("icon_url"):
+                        item["icon_url"] = f"{FLATHUB_ICON_BASE}/{item['id']}.png"
+
+                items.append(item)
     if items:
         db.upsert_apps(items)
     return items
@@ -203,7 +225,6 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         menu_model.append(t("menu_sources"), "win.sources")
         menu_model.append(t("menu_cleanup"), "win.cleanup-flatpak")
         menu_model.append(t("menu_refresh"), "win.refresh-catalog")
-        menu_model.append(t("menu_language"), "win.toggle-lang")
         menu_model.append(t("menu_about"), "win.about")
         menu_btn.set_menu_model(menu_model)
         hbar.pack_end(menu_btn)
@@ -228,6 +249,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             on_launch_app=self.launch_app,
             on_show_permissions=lambda a: self.open_app_details(a, initial_tab="permissions"),
             on_uninstall_app=self.prompt_uninstall_app,
+            on_open_settings=self.open_app_settings,
         )
         self._updates_page = UpdatesPage(
             on_check_apps=self.check_app_updates_async,
@@ -237,6 +259,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             on_update_system=self.start_system_update,
             on_cancel_system=self.cancel_system_update,
             on_reboot_now=self.prompt_reboot,
+            on_cleanup_flatpak=self._cleanup_unused_flatpaks,
         )
         self._drivers_page = DriversPage(
             drivers_backend=self.drivers,
@@ -261,6 +284,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             on_update=self.update_single_app,
             on_uninstall=self.prompt_uninstall_app,
             on_launch=self.launch_app,
+            on_open_settings=self.open_app_settings,
         )
 
     def _build_filter_popover(self) -> Gtk.Popover:
@@ -320,7 +344,6 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             ("sources", lambda *_a: self._show_sources_dialog()),
             ("cleanup-flatpak", lambda *_a: self._cleanup_unused_flatpaks()),
             ("refresh-catalog", lambda *_a: self._refresh_catalog_action()),
-            ("toggle-lang", lambda *_a: self._toggle_language()),
             ("about", lambda *_a: self._show_about_dialog()),
             ("focus-search", lambda *_a: self._focus_search()),
         ):
@@ -452,7 +475,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 self.flatpak.index_local_appstream(force=False)
                 if self._closing:
                     return
-                self.flatpak.sync_popular_from_api(limit=30)
+                self.flatpak.sync_popular_from_api(limit=200)
                 if self._closing:
                     return
                 self._installed_flatpaks = self.flatpak.list_installed()
@@ -864,6 +887,23 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
         show_uninstall_dialog(self, app, _on_confirm)
 
+    def open_app_settings(self, app: dict[str, Any]) -> None:
+        meta = app.get("metadata") or {}
+        cmd = app.get("settings_cmd") or meta.get("settings_cmd")
+        if isinstance(cmd, list) and cmd:
+            try:
+                subprocess.Popen(
+                    [str(x) for x in cmd],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return
+            except Exception:
+                pass
+        self._show_toast(t("toast_launch_failed", name=localize_field(app, "name") or str(app.get("id", ""))))
+
     def launch_app(self, app: dict[str, Any]) -> None:
         aid = str(app.get("id", ""))
         name = localize_field(app, "name") or aid
@@ -964,7 +1004,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
     def _refresh_catalog_action(self) -> None:
         def _worker() -> None:
             self.flatpak.index_local_appstream(force=True)
-            self.flatpak.sync_popular_from_api(limit=30)
+            self.flatpak.sync_popular_from_api(limit=200)
             self._installed_flatpaks = self.flatpak.list_installed()
             self._installed_github = self.github.list_installed()
             self._installed_distrobox = self.distrobox.list_installed()
@@ -972,15 +1012,6 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             GLib.idle_add(lambda: (self._show_toast(t("toast_cache_refreshed")), False)[1])
 
         threading.Thread(target=_worker, daemon=True).start()
-
-    def _toggle_language(self) -> None:
-        new_lang = "en" if get_lang() == "ar" else "ar"
-        set_lang(new_lang)
-        self._apply_direction()
-        self.set_title(t("app_title"))
-        self._explore_page.stop_carousel_timer()
-        self._build_ui()
-        self._refresh_all_views()
 
     def _show_sources_dialog(self) -> None:
         toolbar = Adw.ToolbarView()

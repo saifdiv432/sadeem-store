@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "featured_id": "org.blender.Blender",
   "carousel_featured_ids": [
     "com.obsproject.Studio",
@@ -21,6 +21,8 @@
       "description": "The core control center of Sadeem OS. Manage atomic rpm-ostree system updates, rollback deployments, accent colors, NVIDIA/hardware drivers, Sadeem Box containers, and Sadeem Bar / Menu settings.",
       "description_ar": "مركز التحكم الرئيسي لتوزيعة سديم. يدير تحديثات النظام الذرية، والرجوع للإصدار السابق، وألوان الواجهة، وتعريفات الرسوميات والعتاد، وحاويات سديم، وإعدادات الشريط والقائمة.",
       "backend": "system",
+      "component_type": "app",
+      "runnable": true,
       "source_label": "Sadeem OS",
       "category": "System",
       "icon": "sadeem-system",
@@ -42,6 +44,9 @@
       "description": "GNOME Shell taskbar and dock built for Sadeem OS with Archipelago floating islands, unified panel mode, app dock mode, live window previews, and per-monitor customization.",
       "description_ar": "شريط مهام ومنصة تطبيقات مصممان لبيئة جنوم في توزيعة سديم مع أوضاع الجزر العائمة والشريط الموحد والمنصة ومعاينة النوافذ.",
       "backend": "system",
+      "component_type": "extension",
+      "runnable": false,
+      "settings_cmd": ["/usr/bin/sadeem-system", "--tab=bar"],
       "source_label": "Sadeem OS",
       "category": "System",
       "icon": "preferences-desktop-display-symbolic",
@@ -66,6 +71,9 @@
       "description": "Application launcher extension for Sadeem OS featuring alphabetical sidebar jump grid, smart categories, pinned groups, and power actions.",
       "description_ar": "قائمة إطلاق تطبيقات متكاملة لتوزيعة سديم تضم شريطاً جانبياً أبجدياً وتصنيفات ذكية ومجموعات مخصصة وأزرار الطاقة.",
       "backend": "system",
+      "component_type": "extension",
+      "runnable": false,
+      "settings_cmd": ["/usr/bin/sadeem-system", "--tab=menu"],
       "source_label": "Sadeem OS",
       "category": "System",
       "icon": "view-app-grid-symbolic",
@@ -90,6 +98,8 @@
       "description": "Take crisp screenshots, draw annotations, blur sensitive data, and record Wayland screen sessions effortlessly.",
       "description_ar": "التقط صوراً واضحة للشاشة مع أدوات الرسم والتضبيب والتعليق وتسجيل الشاشة بسلاسة على Wayland.",
       "backend": "system",
+      "component_type": "app",
+      "runnable": true,
       "source_label": "Sadeem OS",
       "category": "Graphics",
       "icon": "sadeem-capture",
@@ -110,6 +120,8 @@
       "description": "Local offline AI workspace to browse, download, and chat with GGUF language and vision models right on your hardware.",
       "description_ar": "بيئة ذكاء اصطناعي محلية لاكتشاف وتنزيل وتشغيل النماذج اللغوية والبصرية على جهازك دون اتصال بالإنترنت.",
       "backend": "system",
+      "component_type": "app",
+      "runnable": true,
       "source_label": "Sadeem OS",
       "category": "Utility",
       "icon": "sadeem-ai-manager",
@@ -130,6 +142,8 @@
       "description": "Browse your photo library chronologically, inspect RAW camera files and EXIF metadata, and edit photos with built-in crop and markup tools.",
       "description_ar": "استعرض مكتبة صورك زمنياً مع دعم ملفات الكاميرات الاحترافية RAW وبيانات EXIF وأدوات التحرير المدمجة.",
       "backend": "system",
+      "component_type": "app",
+      "runnable": true,
       "source_label": "Sadeem OS",
       "category": "Graphics",
       "icon": "sadeem-gallery",
@@ -150,6 +164,8 @@
       "description": "Hardware-accelerated media player powered by OpenGL and libmpv with rich subtitle support and clean Libadwaita controls.",
       "description_ar": "مشغل وسائط مسرّع عتادياً بمحرك OpenGL و libmpv مع دعم متقدم للترجمة وواجهة عصرية.",
       "backend": "system",
+      "component_type": "app",
+      "runnable": true,
       "source_label": "Sadeem OS",
       "category": "AudioVideo",
       "icon": "sadeem-video",
@@ -170,6 +186,8 @@
       "description": "Cut, trim, arrange timelines, apply transitions, and export videos smoothly on Sadeem OS.",
       "description_ar": "قصّ المقاطع ورتّب المخطط الزمني وأضف الانتقالات وصدّر مشاريع الفيديو بسرعة وسهولة.",
       "backend": "system",
+      "component_type": "app",
+      "runnable": true,
       "source_label": "Sadeem OS",
       "category": "AudioVideo",
       "icon": "org.sadeem.VideoEditor",
@@ -190,6 +208,8 @@
       "description": "Convert and compress images, audio, video, and PDF documents with a single drag-and-drop workflow.",
       "description_ar": "حوّل واضغط الصور والصوتيات والفيديو ومستندات PDF بسهولة عبر السحب والإفلات.",
       "backend": "system",
+      "component_type": "app",
+      "runnable": true,
       "source_label": "Sadeem OS",
       "category": "Utility",
       "icon": "io.github.Rumman",
@@ -210,6 +230,8 @@
       "description": "Core Sadeem Atomic helper suite providing .rpm/.deb installation inside Sadeem Box and seamless Windows .exe integration.",
       "description_ar": "حزمة الأدوات الأساسية لتثبيت ملفات .rpm و .deb داخل حاوية سديم وتشغيل برامج ويندوز.",
       "backend": "system",
+      "component_type": "tool",
+      "runnable": false,
       "source_label": "Sadeem OS",
       "category": "System",
       "icon": "system-software-install",
@@ -239,6 +261,7 @@
       "source_label": "GitHub",
       "category": "Network",
       "icon": "misterdownloadmanager",
+      "embedded_icon": "misterDM.svg",
       "fallback_icon": "folder-download-symbolic",
       "repo": "anefzaoui/misterdownloadmanager",
       "repo_url": "https://github.com/anefzaoui/misterdownloadmanager",
@@ -273,6 +296,7 @@
       "source_label": "GitHub",
       "category": "Network",
       "icon": "zapfast",
+      "embedded_icon": "zapfast.svg",
       "fallback_icon": "mail-unread-symbolic",
       "repo": "crmne/zapfast",
       "repo_url": "https://github.com/crmne/zapfast",
@@ -304,7 +328,8 @@
       "backend": "distrobox",
       "source_label": "Distrobox",
       "category": "AudioVideo",
-      "icon": "applications-multimedia-symbolic",
+      "icon": "davinci-resolve",
+      "embedded_icon": "davinci-resolve.svg",
       "fallback_icon": "video-x-generic-symbolic",
       "homepage": "https://www.blackmagicdesign.com/products/davinciresolve",
       "developer": "Blackmagic Design",
@@ -336,7 +361,9 @@
       "backend": "distrobox",
       "source_label": "Distrobox",
       "category": "Development",
-      "icon": "com.visualstudio.code",
+      "icon": "vscode",
+      "embedded_icon": "vscode.svg",
+      "icon_url": "https://code.visualstudio.com/assets/images/code-stable.png",
       "fallback_icon": "applications-engineering-symbolic",
       "homepage": "https://code.visualstudio.com/",
       "developer": "Microsoft",
@@ -344,7 +371,7 @@
       "version": "latest",
       "verified": true,
       "sadeem_pick": false,
-      "popularity_rank": 7400,
+      "popularity_rank": 8950,
       "metadata": {
         "recipe_type": "rpm_deb",
         "package_format": "rpm",
@@ -367,6 +394,8 @@
       "source_label": "Distrobox",
       "category": "Network",
       "icon": "google-chrome",
+      "embedded_icon": "google-chrome.svg",
+      "icon_url": "https://www.google.com/chrome/static/images/chrome-logo-m100.svg",
       "fallback_icon": "web-browser-symbolic",
       "homepage": "https://www.google.com/chrome/",
       "developer": "Google",
@@ -374,7 +403,7 @@
       "version": "latest",
       "verified": true,
       "sadeem_pick": false,
-      "popularity_rank": 7300,
+      "popularity_rank": 8850,
       "metadata": {
         "recipe_type": "rpm_deb",
         "package_format": "rpm",
@@ -396,6 +425,7 @@
       "backend": "flatpak",
       "category": "AudioVideo",
       "icon": "com.obsproject.Studio",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/com.obsproject.Studio.png",
       "verified": true,
       "featured": true,
       "sadeem_pick": true,
@@ -411,6 +441,7 @@
       "backend": "flatpak",
       "category": "Graphics",
       "icon": "org.blender.Blender",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/org.blender.Blender.png",
       "verified": true,
       "featured": true,
       "sadeem_pick": true,
@@ -426,6 +457,7 @@
       "backend": "flatpak",
       "category": "Graphics",
       "icon": "org.kde.krita",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/org.kde.krita.png",
       "verified": true,
       "featured": true,
       "sadeem_pick": true,
@@ -441,6 +473,7 @@
       "backend": "flatpak",
       "category": "Network",
       "icon": "org.localsend.localsend_app",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/org.localsend.localsend_app.png",
       "verified": true,
       "featured": true,
       "sadeem_pick": true,
@@ -456,6 +489,7 @@
       "backend": "flatpak",
       "category": "Office",
       "icon": "md.obsidian.Obsidian",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/md.obsidian.Obsidian.png",
       "verified": true,
       "featured": true,
       "sadeem_pick": true,
@@ -471,10 +505,11 @@
       "backend": "flatpak",
       "category": "AudioVideo",
       "icon": "org.videolan.VLC",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/org.videolan.VLC.png",
       "verified": true,
       "sadeem_pick": true,
       "popular": true,
-      "popularity_rank": 9400
+      "popularity_rank": 9700
     },
     {
       "id": "org.gimp.GIMP",
@@ -485,22 +520,39 @@
       "backend": "flatpak",
       "category": "Graphics",
       "icon": "org.gimp.GIMP",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/org.gimp.GIMP.png",
       "verified": true,
       "popular": true,
-      "popularity_rank": 9300
+      "popularity_rank": 9680
+    },
+    {
+      "id": "com.visualstudio.code",
+      "name": "Visual Studio Code",
+      "name_ar": "فيجوال ستوديو كود",
+      "summary": "Code editing. Redefined.",
+      "summary_ar": "محرر برمجي متكامل وسريع لتطوير البرمجيات",
+      "backend": "flatpak",
+      "category": "Development",
+      "icon": "com.visualstudio.code",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/com.visualstudio.code.png",
+      "verified": true,
+      "popular": true,
+      "popularity_rank": 9550
     },
     {
       "id": "org.mozilla.firefox",
       "name": "Firefox",
       "name_ar": "فيرفوكس",
+      "keywords": ["فيرفكس", "متصفح", "browser", "firefox"],
       "summary": "Fast, private, and secure web browser",
       "summary_ar": "متصفح الويب السريع والآمن",
       "backend": "flatpak",
       "category": "Network",
       "icon": "org.mozilla.firefox",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/org.mozilla.firefox.png",
       "verified": true,
       "sadeem_pick": true,
-      "popularity_rank": 9200
+      "popularity_rank": 9520
     },
     {
       "id": "org.libreoffice.LibreOffice",
@@ -511,9 +563,10 @@
       "backend": "flatpak",
       "category": "Office",
       "icon": "org.libreoffice.LibreOffice",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/org.libreoffice.LibreOffice.png",
       "verified": true,
       "sadeem_pick": true,
-      "popularity_rank": 9100
+      "popularity_rank": 9480
     },
     {
       "id": "com.github.tchx84.Flatseal",
@@ -524,9 +577,10 @@
       "backend": "flatpak",
       "category": "System",
       "icon": "com.github.tchx84.Flatseal",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/com.github.tchx84.Flatseal.png",
       "verified": true,
       "sadeem_pick": true,
-      "popularity_rank": 8900
+      "popularity_rank": 9200
     },
     {
       "id": "com.mattjakeman.ExtensionManager",
@@ -537,9 +591,10 @@
       "backend": "flatpak",
       "category": "System",
       "icon": "com.mattjakeman.ExtensionManager",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/com.mattjakeman.ExtensionManager.png",
       "verified": true,
       "sadeem_pick": true,
-      "popularity_rank": 8800
+      "popularity_rank": 9100
     },
     {
       "id": "com.usebottles.bottles",
@@ -550,9 +605,10 @@
       "backend": "flatpak",
       "category": "Game",
       "icon": "com.usebottles.bottles",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/com.usebottles.bottles.png",
       "verified": true,
       "sadeem_pick": true,
-      "popularity_rank": 8700
+      "popularity_rank": 9000
     },
     {
       "id": "io.github.dvlv.boxbuddyrs",
@@ -563,9 +619,10 @@
       "backend": "flatpak",
       "category": "Development",
       "icon": "io.github.dvlv.boxbuddyrs",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/io.github.dvlv.boxbuddyrs.png",
       "verified": true,
       "sadeem_pick": true,
-      "popularity_rank": 8600
+      "popularity_rank": 8900
     },
     {
       "id": "it.mijorus.gearlever",
@@ -576,9 +633,10 @@
       "backend": "flatpak",
       "category": "Utility",
       "icon": "it.mijorus.gearlever",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/it.mijorus.gearlever.png",
       "verified": true,
       "sadeem_pick": true,
-      "popularity_rank": 8500
+      "popularity_rank": 8800
     },
     {
       "id": "page.tesk.Refine",
@@ -589,9 +647,10 @@
       "backend": "flatpak",
       "category": "System",
       "icon": "page.tesk.Refine",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/page.tesk.Refine.png",
       "verified": true,
       "sadeem_pick": true,
-      "popularity_rank": 8400
+      "popularity_rank": 8600
     },
     {
       "id": "org.gnome.TextEditor",
@@ -602,9 +661,10 @@
       "backend": "flatpak",
       "category": "Utility",
       "icon": "org.gnome.TextEditor",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/org.gnome.TextEditor.png",
       "verified": true,
       "sadeem_pick": true,
-      "popularity_rank": 8300
+      "popularity_rank": 8500
     },
     {
       "id": "net.davidotek.pupgui2",
@@ -615,9 +675,10 @@
       "backend": "flatpak",
       "category": "Game",
       "icon": "net.davidotek.pupgui2",
+      "icon_url": "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/net.davidotek.pupgui2.png",
       "verified": true,
       "sadeem_pick": true,
-      "popularity_rank": 8250
+      "popularity_rank": 8450
     }
   ]
 }
