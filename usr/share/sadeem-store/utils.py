@@ -307,7 +307,7 @@ def download_file_verified(
     dest_abs = os.path.abspath(dest_path)
     parent = os.path.dirname(dest_abs)
     os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".dl-", dir=parent)
+    fd, tmp_path = tempfile.mkstemp(prefix=".dl-", suffix=".part", dir=parent)
     os.close(fd)
 
     req_headers = {"User-Agent": USER_AGENT}

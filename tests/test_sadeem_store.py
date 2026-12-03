@@ -257,6 +257,51 @@ class TestSQLiteFTS5(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_search_priority_exact_name_beats_summary_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "rank.db"))
+            try:
+                db.upsert_apps(
+                    [
+                        {
+                            "id": "io.github.Datcord",
+                            "backend": "flatpak",
+                            "name": "Datcord",
+                            "summary": "Better than Firefox web Discord client",
+                            "description": "Firefox Firefox Firefox mentioned repeatedly",
+                            "popularity_rank": 10000,
+                            "verified": True,
+                        },
+                        {
+                            "id": "org.mozilla.firefox",
+                            "backend": "flatpak",
+                            "name": "Firefox",
+                            "name_ar": "فيرفوكس",
+                            "summary": "Fast web browser",
+                            "popularity_rank": 9520,
+                            "verified": True,
+                        },
+                    ]
+                )
+                results = db.search_apps("firefox")
+                self.assertGreaterEqual(len(results), 2)
+                self.assertEqual(results[0]["id"], "org.mozilla.firefox")
+            finally:
+                db.close()
+
+    def test_corrupt_sqlite_db_self_heals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "corrupt.db")
+            with open(db_path, "wb") as f:
+                f.write(b"NOT_A_VALID_SQLITE_DATABASE_HEADER_0000000000000000")
+            db = StoreDB(db_path)
+            try:
+                db.upsert_apps([{"id": "org.test.App", "backend": "flatpak", "name": "Test App"}])
+                self.assertEqual(db.count_apps(), 1)
+                self.assertEqual(db.get_app("org.test.App")["name"], "Test App")
+            finally:
+                db.close()
+
 
 class TestPhase2DriversAndDistrobox(unittest.TestCase):
     def test_lspci_mm_clean_parsing_no_quotes_or_flags(self):
@@ -608,26 +653,58 @@ class TestSystemBackendAndRetry(unittest.TestCase):
 
 
 class TestQueueAndPackaging(unittest.TestCase):
-    def test_queue_executes_task(self):
+    def test_queue_executes_and_deduplicates_active_app_id(self):
         qm = QueueManager()
+        gate = threading.Event()
         done_evt = threading.Event()
         res_holder = {}
+
+        def _slow_runner(ctx: TaskContext):
+            gate.wait(timeout=3.0)
+            ctx.set_progress(0.5)
+            return {"ok": True}
 
         def _done(t_obj: QueueTask) -> None:
             res_holder["status"] = t_obj.status
             done_evt.set()
 
-        qm.enqueue(
-            app_id="test.app",
-            title="Test Task",
+        t1 = qm.enqueue(
+            app_id="test.dup.app",
+            title="Test Task 1",
             action="install",
             backend="flatpak",
-            runner=lambda ctx: (ctx.set_progress(0.5), {"ok": True})[1],
+            runner=_slow_runner,
             on_done=_done,
         )
+        t2 = qm.enqueue(
+            app_id="test.dup.app",
+            title="Test Task 2",
+            action="install",
+            backend="flatpak",
+            runner=_slow_runner,
+        )
+        self.assertEqual(t1.task_id, t2.task_id)
+        self.assertEqual(qm.active_count(), 1)
+        gate.set()
         self.assertTrue(done_evt.wait(timeout=5.0))
         self.assertEqual(res_holder.get("status"), "done")
         qm.shutdown()
+
+    def test_game_category_mapping_and_official_icon(self):
+        from backends.flatpak_backend import CATEGORY_MAP
+        self.assertEqual(CATEGORY_MAP["Game"], "Game")
+        self.assertEqual(CATEGORY_MAP["Games"], "Game")
+
+        icon_path = os.path.join(
+            REPO_ROOT, "usr", "share", "icons", "hicolor", "scalable", "apps", "org.sadeem.Store.svg"
+        )
+        self.assertTrue(os.path.isfile(icon_path))
+        with open(
+            os.path.join(REPO_ROOT, "usr", "share", "applications", "org.sadeem.Store.desktop"),
+            "r",
+            encoding="utf-8",
+        ) as df:
+            self.assertIn("Icon=org.sadeem.Store", df.read())
 
     def test_py_compile_all_sources(self):
         targets = [os.path.join(REPO_ROOT, "usr", "bin", "sadeem-store")]

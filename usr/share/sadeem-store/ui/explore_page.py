@@ -287,10 +287,34 @@ class ExplorePage(Gtk.ScrolledWindow):
         wrap.append(overlay)
 
         if len(slides) > 1:
-            dots = Adw.CarouselIndicatorDots()
-            dots.set_carousel(carousel)
-            dots.set_halign(Gtk.Align.CENTER)
-            wrap.append(dots)
+            dots_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            dots_box.set_halign(Gtk.Align.CENTER)
+            dots_box.set_margin_top(2)
+            dot_btns: list[Gtk.Button] = []
+
+            def _sync_dots(*_a: Any) -> None:
+                active_idx = int(round(carousel.get_position()))
+                for j, b in enumerate(dot_btns):
+                    if j == active_idx:
+                        b.add_css_class("sadeem-carousel-dot-active")
+                    else:
+                        b.remove_css_class("sadeem-carousel-dot-active")
+
+            for i in range(len(slides)):
+                dbtn = Gtk.Button()
+                dbtn.add_css_class("flat")
+                dbtn.add_css_class("sadeem-carousel-dot")
+                dbtn.set_valign(Gtk.Align.CENTER)
+                dbtn.connect(
+                    "clicked",
+                    lambda _b, idx=i: carousel.scroll_to(carousel.get_nth_page(idx), True),
+                )
+                dots_box.append(dbtn)
+                dot_btns.append(dbtn)
+
+            carousel.connect("notify::position", _sync_dots)
+            _sync_dots()
+            wrap.append(dots_box)
 
         return wrap
 

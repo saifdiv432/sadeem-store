@@ -86,7 +86,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
         # Card 1: Application Updates
         apps_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         apps_card.add_css_class("sadeem-app-card")
-        apps_card.set_size_request(390, -1)
+        apps_card.set_size_request(320, -1)
         apps_card.set_valign(Gtk.Align.START)
 
         self._apps_group = Adw.PreferencesGroup(
@@ -113,7 +113,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
         # Card 2: System & Hardware Updates
         sys_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         sys_card.add_css_class("sadeem-app-card")
-        sys_card.set_size_request(390, -1)
+        sys_card.set_size_request(320, -1)
         sys_card.set_valign(Gtk.Align.START)
 
         self._sys_group = Adw.PreferencesGroup(

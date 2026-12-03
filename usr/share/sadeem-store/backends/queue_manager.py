@@ -149,16 +149,21 @@ class QueueManager:
         runner: Callable[[TaskContext], dict[str, Any]],
         on_done: Optional[Callable[[QueueTask], None]] = None,
     ) -> QueueTask:
-        task_id = f"{action}:{app_id}:{uuid.uuid4().hex[:8]}"
-        task = QueueTask(
-            task_id=task_id,
-            app_id=app_id,
-            title=title,
-            action=action,
-            backend=backend,
-            status="queued",
-        )
         with self._lock:
+            # Prevent duplicate concurrent tasks for the same app_id
+            for existing in self._tasks.values():
+                if existing.app_id == app_id and existing.status in ("queued", "running", "retrying"):
+                    return existing
+
+            task_id = f"{action}:{app_id}:{uuid.uuid4().hex[:8]}"
+            task = QueueTask(
+                task_id=task_id,
+                app_id=app_id,
+                title=title,
+                action=action,
+                backend=backend,
+                status="queued",
+            )
             self._tasks[task_id] = task
             self._order.append(task_id)
             self._runners[task_id] = (runner, on_done)
@@ -229,6 +234,7 @@ class QueueManager:
                         _call_done()
 
     def cancel_task(self, task_id: str) -> bool:
+        task_ref: Optional[QueueTask] = None
         with self._lock:
             task = self._tasks.get(task_id)
             if not task:
@@ -237,8 +243,23 @@ class QueueManager:
             if task.status == "queued":
                 task.status = "cancelled"
                 task.finished_at = time.time()
-            self._emit(task)
-            return True
+            task_ref = task
+        if task_ref and task_ref.backend == "system" and task_ref.action == "sys_update":
+            def _cancel_ostree() -> None:
+                try:
+                    import subprocess
+                    subprocess.run(
+                        ["rpm-ostree", "cancel"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=10,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            threading.Thread(target=_cancel_ostree, daemon=True).start()
+        self._emit(task_ref)
+        return True
 
     def clear_finished(self) -> int:
         with self._lock:

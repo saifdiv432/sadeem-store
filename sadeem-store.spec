@@ -11,16 +11,20 @@ Requires:       python3
 Requires:       python3-gobject
 Requires:       gtk4
 Requires:       libadwaita
+Requires:       flatpak
+Requires:       pciutils
+Requires:       usbutils
+Requires:       rpm-ostree
+Requires:       fwupd
+Requires:       distrobox
 Requires:       hicolor-icon-theme
-Recommends:     flatpak
-Recommends:     rpm-ostree
-Recommends:     fwupd
 
 %description
 Sadeem Store (متجر سديم) is a lightweight, zero-daemon GTK4 + Libadwaita
 software center for Sadeem OS (Fedora Atomic Silverblue / GNOME / Wayland),
 integrating local AppStream + Flathub API v2, verified GitHub Releases in
-user space, native Sadeem apps, and independent rpm-ostree/fwupd updates.
+user space, native Sadeem apps, hardware/drivers management, Distrobox
+recipes (including guided DaVinci Resolve), and independent rpm-ostree/fwupd updates.
 
 %prep
 %setup -q
@@ -32,18 +36,26 @@ user space, native Sadeem apps, and independent rpm-ostree/fwupd updates.
 install -D -m 0755 usr/bin/sadeem-store %{buildroot}%{_bindir}/sadeem-store
 install -d -m 0755 %{buildroot}%{_datadir}/sadeem-store
 cp -a usr/share/sadeem-store/* %{buildroot}%{_datadir}/sadeem-store/
+install -d -m 0755 %{buildroot}%{_datadir}/sadeem-store/icons
+install -m 0644 usr/share/sadeem-store/icons/*.svg %{buildroot}%{_datadir}/sadeem-store/icons/
 install -D -m 0644 usr/share/applications/org.sadeem.Store.desktop %{buildroot}%{_datadir}/applications/org.sadeem.Store.desktop
-install -D -m 0644 usr/share/icons/hicolor/scalable/apps/sadeem-store.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/sadeem-store.svg
-ln -sfn sadeem-store.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.sadeem.Store.svg
+install -D -m 0644 usr/share/icons/hicolor/scalable/apps/org.sadeem.Store.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.sadeem.Store.svg
+ln -sfn org.sadeem.Store.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/sadeem-store.svg
+
+%post
+gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
+
+%postun
+gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 
 %files
 %doc README.md
 %attr(0755,root,root) %{_bindir}/sadeem-store
 %{_datadir}/sadeem-store/
 %{_datadir}/applications/org.sadeem.Store.desktop
-%{_datadir}/icons/hicolor/scalable/apps/sadeem-store.svg
 %{_datadir}/icons/hicolor/scalable/apps/org.sadeem.Store.svg
+%{_datadir}/icons/hicolor/scalable/apps/sadeem-store.svg
 
 %changelog
 * Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.0-1
-- Initial standalone release of Sadeem Store (sadeem-store)
+- Initial standalone v1.0.0 release of Sadeem Store (sadeem-store)

@@ -65,6 +65,7 @@ CATEGORY_MAP = {
     "Development": "Development",
     "IDE": "Development",
     "Game": "Game",
+    "Games": "Game",
     "Utility": "Utility",
     "Accessories": "Utility",
     "System": "System",
@@ -230,6 +231,33 @@ class FlatpakBackend:
             if d not in by_dir or p.endswith(".xml"):
                 by_dir[d] = p
         return list(by_dir.values())
+
+    def bootstrap_appstream_if_missing(self, on_done: Optional[Callable[[int], None]] = None) -> bool:
+        """If no local appstream.xml(.gz) exists, run `flatpak update --appstream --noninteractive` and re-index."""
+        if self._find_appstream_files() or not self.has_flatpak():
+            return False
+
+        def _bg() -> None:
+            try:
+                res = subprocess.run(
+                    ["flatpak", "update", "--appstream", "--noninteractive"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+                count = 0
+                if res.returncode == 0:
+                    count = self.index_local_appstream(force=True)
+                if on_done is not None:
+                    on_done(count)
+            except Exception:
+                pass
+
+        import threading
+        threading.Thread(target=_bg, daemon=True).start()
+        return True
 
     def index_local_appstream(self, force: bool = False) -> int:
         """Index installed Flatpak remote AppStream XML into SQLite FTS5."""
@@ -539,10 +567,11 @@ class FlatpakBackend:
         """Fetch top apps for a Flathub category so 'Most Popular' sorts by true popularity."""
         if not category or category == "All":
             return self.sync_popular_from_api(limit=200)
+        flathub_cat = "Game" if category in ("Game", "Games") else category
         try:
             data = self._flathub_request(
-                f"/collection/category/{category}?page=1&per_page={int(limit)}",
-                cache_key=f"flathub:cat:{category}:{limit}",
+                f"/collection/category/{flathub_cat}?page=1&per_page={int(limit)}",
+                cache_key=f"flathub:cat:{flathub_cat}:{limit}",
             )
             hits = data.get("hits", []) if isinstance(data, dict) else []
             apps = self._hits_to_apps(hits, base_rank=7000, mark_popular=False)

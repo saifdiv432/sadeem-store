@@ -14,7 +14,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from backends.distrobox_backend import DistroboxBackend
 from backends.drivers_backend import DriversBackend
@@ -81,6 +81,26 @@ def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str,
     return items
 
 
+def _setup_icon_theme() -> None:
+    """Register local repo/system icon directories and set default Sadeem Store window icon."""
+    try:
+        Gtk.Window.set_default_icon_name("org.sadeem.Store")
+    except Exception:
+        pass
+    display = Gdk.Display.get_default()
+    if display is None:
+        return
+    theme = Gtk.IconTheme.get_for_display(display)
+    local_icons = os.path.abspath(os.path.join(SHARE_DIR, "..", "icons"))
+    for path in (
+        local_icons,
+        os.path.join(local_icons, "hicolor", "scalable", "apps"),
+        "/usr/share/icons/hicolor/scalable/apps",
+    ):
+        if os.path.isdir(path):
+            theme.add_search_path(path)
+
+
 class SadeemStoreWindow(Adw.ApplicationWindow):
     """Main Sadeem Store window with NavigationSplitView, always-open search, and queue popover."""
 
@@ -89,6 +109,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self.set_default_size(1220, 780)
         self.set_size_request(760, 540)
 
+        _setup_icon_theme()
         ensure_css_loaded()
         self._apply_direction()
 
@@ -472,7 +493,13 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             try:
                 if self._closing:
                     return
-                self.flatpak.index_local_appstream(force=False)
+                n_idx = self.flatpak.index_local_appstream(force=False)
+                if n_idx == 0 and self.flatpak.db.count_apps() <= 35:
+                    self.flatpak.bootstrap_appstream_if_missing(
+                        on_done=lambda _c: (
+                            GLib.idle_add(self._refresh_all_views) if not self._closing else None
+                        )
+                    )
                 if self._closing:
                     return
                 self.flatpak.sync_popular_from_api(limit=200)
@@ -1053,7 +1080,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         if hasattr(Adw, "AboutDialog"):
             dlg = Adw.AboutDialog(
                 application_name=t("app_title"),
-                application_icon="sadeem-store",
+                application_icon="org.sadeem.Store",
                 version="1.0.0",
                 developer_name="Sadeem OS",
                 license_type=Gtk.License.GPL_3_0,
@@ -1065,7 +1092,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             win = Adw.AboutWindow(
                 transient_for=self,
                 application_name=t("app_title"),
-                application_icon="sadeem-store",
+                application_icon="org.sadeem.Store",
                 version="1.0.0",
                 developer_name="Sadeem OS",
                 license_type=Gtk.License.GPL_3_0,

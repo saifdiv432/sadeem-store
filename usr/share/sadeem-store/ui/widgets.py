@@ -76,6 +76,21 @@ SADEEM_STORE_CSS = """
 .sadeem-carousel-nav:hover {
     background-color: rgba(255, 255, 255, 0.26);
 }
+.sadeem-carousel-dot {
+    min-width: 10px;
+    min-height: 10px;
+    padding: 0;
+    border-radius: 9999px;
+    background-color: alpha(currentColor, 0.25);
+    transition: all 140ms ease;
+}
+.sadeem-carousel-dot:hover {
+    background-color: alpha(currentColor, 0.50);
+}
+.sadeem-carousel-dot-active {
+    min-width: 24px;
+    background-color: #7a1c33;
+}
 .sadeem-hero-badge {
     background-color: rgba(255, 255, 255, 0.18);
     color: #ffffff;

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <clipPath id="storeSquircle">
+      <rect x="8" y="8" width="112" height="112" rx="26"/>
+    </clipPath>
+    <linearGradient id="sadeemBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7a1c33"/>
+      <stop offset="52%" stop-color="#442646"/>
+      <stop offset="100%" stop-color="#0f4c5c"/>
+    </linearGradient>
+    <radialGradient id="sadeemGlow" cx="50%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#e04f70" stop-opacity="0.34"/>
+      <stop offset="58%" stop-color="#0b0d14" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0b0d14" stop-opacity="0.45"/>
+    </radialGradient>
+    <linearGradient id="bagBody" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#cbd5e1" stop-opacity="0.94"/>
+    </linearGradient>
+    <linearGradient id="bagShadow" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#94a3b8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#64748b" stop-opacity="0.10"/>
+    </linearGradient>
+    <linearGradient id="sadeemGem" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e04f70"/>
+      <stop offset="55%" stop-color="#7a1c33"/>
+      <stop offset="100%" stop-color="#115e59"/>
+    </linearGradient>
+    <linearGradient id="handleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#99f6e4"/>
+      <stop offset="50%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#fbcfe8"/>
+    </linearGradient>
+  </defs>
+
+  <g clip-path="url(#storeSquircle)">
+    <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#sadeemBg)"/>
+    <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#sadeemGlow)"/>
+    <!-- Subtle geometric orbital ring -->
+    <circle cx="64" cy="64" r="46" fill="none" stroke="#e2e8f0" stroke-opacity="0.14" stroke-width="1.8"/>
+  </g>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="none" stroke="#e2e8f0" stroke-opacity="0.45" stroke-width="2"/>
+
+  <!-- Store Handle -->
+  <path d="M46 47 C46 28, 82 28, 82 47" fill="none" stroke="url(#handleGrad)" stroke-width="6.5" stroke-linecap="round"/>
+
+  <!-- Bag Body -->
+  <rect x="28" y="45" width="72" height="58" rx="15" fill="url(#bagBody)" stroke="#ffffff" stroke-opacity="0.7" stroke-width="1.5"/>
+  <!-- Top Fold Depth -->
+  <path d="M28 57 Q64 63 100 57 L100 45 Q100 45 28 45 Z" fill="url(#bagShadow)"/>
+  <!-- Handle Grommets -->
+  <circle cx="46" cy="52" r="3.4" fill="#7a1c33"/>
+  <circle cx="82" cy="52" r="3.4" fill="#0f4c5c"/>
+
+  <!-- Sadeem Burgundy/Teal Diamond Emblem + Download Spark -->
+  <path d="M64 56 L80 74 L64 92 L48 74 Z" fill="url(#sadeemGem)"/>
+  <path d="M64 64 L64 80 M57.5 74.5 L64 81 L70.5 74.5" fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Accent Corner Sparkle -->
+  <circle cx="96" cy="26" r="2.6" fill="#99f6e4"/>
+</svg>

@@ -71,12 +71,39 @@ class StoreDB:
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
-            self._init_schema()
+        self._conn = self._open_with_recovery()
+
+    def _remove_corrupt_db_files(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            target = f"{self.db_path}{suffix}"
+            try:
+                if os.path.exists(target):
+                    os.unlink(target)
+            except OSError:
+                pass
+
+    def _open_with_recovery(self) -> sqlite3.Connection:
+        for attempt in range(2):
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = sqlite3.connect(self.db_path, check_same_thread=False)
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                self._conn = conn
+                self._init_schema()
+                return conn
+            except sqlite3.DatabaseError:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                if attempt == 0:
+                    self._remove_corrupt_db_files()
+                    continue
+                raise
+        raise RuntimeError("Failed to initialize SQLite StoreDB")
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -415,7 +442,7 @@ class StoreDB:
         category: Optional[str] = None,
         limit: int = 80,
     ) -> list[dict[str, Any]]:
-        """Full-text FTS5 search with Arabic normalization across all localized names/summaries."""
+        """Full-text FTS5 search ranked by exact/prefix/name match, then popularity & BM25."""
         fts_q = _safe_fts_query(query)
         if not fts_q:
             return self.list_apps(
@@ -424,6 +451,8 @@ class StoreDB:
                 category=category,
                 limit=limit,
             )
+
+        cand_limit = max(limit * 3, 120)
         clauses: list[str] = ["apps_fts MATCH ?"]
         params: list[Any] = [fts_q]
         if backend and backend != "all":
@@ -442,35 +471,62 @@ class StoreDB:
                      a.popularity_rank DESC, a.verified DESC, a.popular DESC
             LIMIT ?
         """
-        params.append(limit)
+        params.append(cand_limit)
         with self._lock:
             if self._closed:
                 return []
             rows = self._conn.execute(sql, params).fetchall()
-            if rows:
-                return [self._row_to_dict(r) for r in rows]
+            if not rows:
+                norm = normalize_search_text(query)
+                if not norm:
+                    return []
+                like_clauses: list[str] = ["search_blob LIKE ?"]
+                like_params: list[Any] = [f"%{norm}%"]
+                if backend and backend != "all":
+                    like_clauses.append("backend = ?")
+                    like_params.append(backend)
+                if verified_only:
+                    like_clauses.append("verified = 1")
+                if category and category != "All":
+                    like_clauses.append("(category = ? OR categories_json LIKE ?)")
+                    like_params.extend([category, f'%"{category}"%'])
+                like_params.append(cand_limit)
+                rows = self._conn.execute(
+                    f"SELECT * FROM apps WHERE {' AND '.join(like_clauses)} "
+                    "ORDER BY popularity_rank DESC, verified DESC, name ASC LIMIT ?",
+                    like_params,
+                ).fetchall()
 
-            # Fallback normalized LIKE match for partial/root Arabic queries
-            norm = normalize_search_text(query)
-            if not norm:
-                return []
-            like_clauses: list[str] = ["search_blob LIKE ?"]
-            like_params: list[Any] = [f"%{norm}%"]
-            if backend and backend != "all":
-                like_clauses.append("backend = ?")
-                like_params.append(backend)
-            if verified_only:
-                like_clauses.append("verified = 1")
-            if category and category != "All":
-                like_clauses.append("(category = ? OR categories_json LIKE ?)")
-                like_params.extend([category, f'%"{category}"%'])
-            like_params.append(limit)
-            rows2 = self._conn.execute(
-                f"SELECT * FROM apps WHERE {' AND '.join(like_clauses)} "
-                "ORDER BY popularity_rank DESC, verified DESC, name ASC LIMIT ?",
-                like_params,
-            ).fetchall()
-            return [self._row_to_dict(r) for r in rows2]
+            results = [self._row_to_dict(r) for r in rows]
+
+        norm_q = normalize_search_text(query)
+
+        def _rank_key(indexed_app: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int, int]:
+            bm25_pos, app = indexed_app
+            n_name = normalize_search_text(str(app.get("name") or ""))
+            n_name_ar = normalize_search_text(str(app.get("name_ar") or ""))
+            n_id = normalize_search_text(str(app.get("id") or ""))
+            id_tail = n_id.rsplit(".", 1)[-1] if "." in n_id else n_id
+
+            if norm_q in (n_name, n_name_ar, n_id, id_tail):
+                match_tier = 0
+            elif any(cand.startswith(norm_q) for cand in (n_name, n_name_ar, n_id, id_tail) if cand):
+                match_tier = 1
+            elif any(norm_q in cand for cand in (n_name, n_name_ar, n_id) if cand):
+                match_tier = 2
+            else:
+                match_tier = 3
+
+            return (
+                match_tier,
+                -int(app.get("popularity_rank") or 0),
+                0 if app.get("verified") else 1,
+                0 if app.get("popular") else 1,
+                bm25_pos,
+            )
+
+        ranked = [app for _pos, app in sorted(enumerate(results), key=_rank_key)]
+        return ranked[:limit]
 
     def count_apps(self) -> int:
         with self._lock:
