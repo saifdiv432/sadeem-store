@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Download & installation queue drawer/dialog with speed, size, cancel, and collapsible live log."""
+"""Always-accessible Download & Install Manager popover attached to the top bar button."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gtk, Pango
+from gi.repository import Gtk, Pango
 
 from backends.queue_manager import QueueManager, QueueTask
 from i18n import t
@@ -17,87 +17,77 @@ from ui.widgets import safe_icon_name
 from utils import format_bytes
 
 
-class QueueDrawer:
-    """Dialog presenting live download/install/update queue items."""
+class QueuePopover(Gtk.Popover):
+    """Crisp Gtk.Popover presenting active/completed downloads, speed, cancel, and collapsible log."""
 
-    def __init__(self, parent: Gtk.Window, queue_mgr: QueueManager) -> None:
-        self.parent = parent
+    def __init__(self, queue_mgr: QueueManager) -> None:
+        super().__init__()
         self.queue_mgr = queue_mgr
-        self._dlg: Optional[Adw.Dialog] = None
-        self._list_box: Optional[Gtk.Box] = None
-        self._empty_page: Optional[Adw.StatusPage] = None
-        self._scroll: Optional[Gtk.ScrolledWindow] = None
-        self._listener_bound = False
+        self.set_size_request(460, -1)
 
-    def present(self) -> None:
-        if self._dlg is None:
-            self._build()
-        self.refresh()
-        if hasattr(Adw, "Dialog"):
-            self._dlg.present(self.parent)
-        else:
-            self._dlg.present()
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(12)
+        root.set_margin_bottom(12)
+        root.set_margin_start(14)
+        root.set_margin_end(14)
 
-    def _build(self) -> None:
-        toolbar = Adw.ToolbarView()
-        hbar = Adw.HeaderBar()
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title = Gtk.Label(label=t("queue_title"), xalign=0)
+        title.add_css_class("title-4")
+        title.set_hexpand(True)
+        hdr.append(title)
 
-        clear_btn = Gtk.Button(label=t("queue_clear_finished"))
-        clear_btn.connect("clicked", lambda _b: self.queue_mgr.clear_finished())
-        hbar.pack_end(clear_btn)
-        toolbar.add_top_bar(hbar)
+        self._clear_btn = Gtk.Button(label=t("queue_clear_finished"))
+        self._clear_btn.add_css_class("flat")
+        self._clear_btn.connect("clicked", lambda _b: self.queue_mgr.clear_finished())
+        hdr.append(self._clear_btn)
+        root.append(hdr)
 
-        stack = Gtk.Stack()
-        self._stack = stack
+        root.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
-        self._empty_page = Adw.StatusPage(
-            icon_name=safe_icon_name(["folder-download-symbolic", "document-save-symbolic"]),
-            title=t("queue_empty_title"),
-            description=t("queue_empty_desc"),
+        self._empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self._empty_box.set_margin_top(18)
+        self._empty_box.set_margin_bottom(18)
+        self._empty_box.set_halign(Gtk.Align.CENTER)
+
+        empty_icon = Gtk.Image.new_from_icon_name(
+            safe_icon_name(["folder-download-symbolic", "document-save-symbolic"])
         )
-        stack.add_named(self._empty_page, "empty")
+        empty_icon.set_pixel_size(36)
+        empty_icon.add_css_class("dim-label")
+        self._empty_box.append(empty_icon)
+
+        empty_title = Gtk.Label(label=t("queue_empty_title"))
+        empty_title.add_css_class("heading")
+        self._empty_box.append(empty_title)
+
+        empty_desc = Gtk.Label(label=t("queue_empty_desc"))
+        empty_desc.add_css_class("caption")
+        empty_desc.add_css_class("dim-label")
+        empty_desc.set_wrap(True)
+        empty_desc.set_max_width_chars(44)
+        empty_desc.set_justify(Gtk.Justification.CENTER)
+        self._empty_box.append(empty_desc)
+        root.append(self._empty_box)
 
         self._scroll = Gtk.ScrolledWindow()
-        self._scroll.set_vexpand(True)
-        self._list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        self._list_box.set_margin_top(16)
-        self._list_box.set_margin_bottom(16)
-        self._list_box.set_margin_start(16)
-        self._list_box.set_margin_end(16)
+        self._scroll.set_max_content_height(360)
+        self._scroll.set_propagate_natural_height(True)
+        self._scroll.set_visible(False)
+
+        self._list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self._scroll.set_child(self._list_box)
-        stack.add_named(self._scroll, "list")
+        root.append(self._scroll)
 
-        toolbar.set_content(stack)
-
-        if hasattr(Adw, "Dialog"):
-            dlg = Adw.Dialog()
-            dlg.set_title(t("queue_title"))
-            dlg.set_content_width(560)
-            dlg.set_content_height(480)
-            dlg.set_child(toolbar)
-            self._dlg = dlg
-        else:
-            win = Adw.Window(
-                transient_for=self.parent,
-                modal=False,
-                title=t("queue_title"),
-                default_width=560,
-                default_height=480,
-            )
-            win.set_content(toolbar)
-            self._dlg = win
-
-        if not self._listener_bound:
-            self.queue_mgr.add_listener(self._on_queue_event)
-            self._listener_bound = True
+        self.set_child(root)
+        self.queue_mgr.add_listener(self._on_queue_event)
+        self.connect("map", lambda *_a: self.refresh())
 
     def _on_queue_event(self, _task: Optional[QueueTask]) -> None:
-        if self._dlg is not None and self._dlg.get_visible():
+        if self.get_visible():
             self.refresh()
 
     def refresh(self) -> None:
-        if self._list_box is None:
-            return
         child = self._list_box.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling()
@@ -105,16 +95,18 @@ class QueueDrawer:
             child = nxt
 
         tasks = self.queue_mgr.list_tasks()
-        if not tasks:
-            self._stack.set_visible_child_name("empty")
-            return
+        has_tasks = bool(tasks)
+        self._empty_box.set_visible(not has_tasks)
+        self._scroll.set_visible(has_tasks)
+        self._clear_btn.set_sensitive(
+            any(tk.status in ("done", "failed", "cancelled") for tk in tasks)
+        )
 
-        self._stack.set_visible_child_name("list")
         for task in tasks:
             self._list_box.append(self._build_task_card(task))
 
     def _build_task_card(self, task: QueueTask) -> Gtk.Box:
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         card.add_css_class("sadeem-app-card")
 
         top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -181,9 +173,13 @@ class QueueDrawer:
             tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
             tv.get_buffer().set_text("\n".join(task.logs[-80:]))
             sc = Gtk.ScrolledWindow()
-            sc.set_min_content_height(110)
+            sc.set_min_content_height(100)
             sc.set_child(tv)
             exp.set_child(sc)
             card.append(exp)
 
         return card
+
+
+# Keep QueueDrawer alias for backward compatibility
+QueueDrawer = QueuePopover

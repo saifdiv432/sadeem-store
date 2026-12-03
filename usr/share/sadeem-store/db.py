@@ -29,6 +29,7 @@ class StoreDB:
         self.db_path = os.path.abspath(os.path.expanduser(db_path))
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._lock = threading.RLock()
+        self._closed = False
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -63,6 +64,7 @@ class StoreDB:
                 featured INTEGER DEFAULT 0,
                 sadeem_pick INTEGER DEFAULT 0,
                 popular INTEGER DEFAULT 0,
+                popularity_rank INTEGER DEFAULT 0,
                 install_size INTEGER DEFAULT 0,
                 download_size INTEGER DEFAULT 0,
                 sandbox_level TEXT DEFAULT 'sandboxed',
@@ -100,10 +102,18 @@ class StoreDB:
             );
             """
         )
+        # Migrate existing Stage 1 databases smoothly
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(apps)").fetchall()
+        }
+        if "popularity_rank" not in cols:
+            self._conn.execute("ALTER TABLE apps ADD COLUMN popularity_rank INTEGER DEFAULT 0")
         self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             try:
                 self._conn.close()
             except Exception:
@@ -125,6 +135,7 @@ class StoreDB:
                 d[target] = default
         for bcol in ("verified", "featured", "sadeem_pick", "popular"):
             d[bcol] = bool(d.get(bcol, 0))
+        d["popularity_rank"] = int(d.get("popularity_rank") or 0)
         return d
 
     def upsert_apps(self, apps: list[dict[str, Any]]) -> int:
@@ -133,6 +144,8 @@ class StoreDB:
             return 0
         now = time.time()
         with self._lock:
+            if self._closed:
+                return 0
             cur = self._conn.cursor()
             for app in apps:
                 app_id = str(app["id"])
@@ -158,6 +171,7 @@ class StoreDB:
                 featured = 1 if app.get("featured") else 0
                 sadeem_pick = 1 if app.get("sadeem_pick") else 0
                 popular = 1 if app.get("popular") else 0
+                popularity_rank = int(app.get("popularity_rank") or 0)
                 install_size = int(app.get("install_size") or 0)
                 download_size = int(app.get("download_size") or 0)
                 sandbox_level = str(app.get("sandbox_level") or "sandboxed")
@@ -174,10 +188,10 @@ class StoreDB:
                         description, description_ar, developer, license, version,
                         category, categories_json, icon, icon_url, source_label,
                         homepage, repo, repo_url, verified, featured, sadeem_pick,
-                        popular, install_size, download_size, sandbox_level,
+                        popular, popularity_rank, install_size, download_size, sandbox_level,
                         permissions_json, screenshots_json, releases_json,
                         metadata_json, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         backend=excluded.backend,
                         name=excluded.name,
@@ -201,6 +215,7 @@ class StoreDB:
                         featured=MAX(apps.featured, excluded.featured),
                         sadeem_pick=MAX(apps.sadeem_pick, excluded.sadeem_pick),
                         popular=MAX(apps.popular, excluded.popular),
+                        popularity_rank=CASE WHEN excluded.popularity_rank > 0 THEN MAX(apps.popularity_rank, excluded.popularity_rank) ELSE apps.popularity_rank END,
                         install_size=CASE WHEN excluded.install_size > 0 THEN excluded.install_size ELSE apps.install_size END,
                         download_size=CASE WHEN excluded.download_size > 0 THEN excluded.download_size ELSE apps.download_size END,
                         sandbox_level=excluded.sandbox_level,
@@ -215,7 +230,7 @@ class StoreDB:
                         description, description_ar, developer, license_str, version,
                         category, categories_json, icon, icon_url, source_label,
                         homepage, repo, repo_url, verified, featured, sadeem_pick,
-                        popular, install_size, download_size, sandbox_level,
+                        popular, popularity_rank, install_size, download_size, sandbox_level,
                         permissions_json, screenshots_json, releases_json,
                         metadata_json, updated_at,
                     ),
@@ -270,7 +285,11 @@ class StoreDB:
             clauses.append("popular = 1")
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM apps {where} ORDER BY featured DESC, sadeem_pick DESC, popular DESC, name ASC LIMIT ?"
+        sql = (
+            f"SELECT * FROM apps {where} "
+            "ORDER BY popularity_rank DESC, popular DESC, verified DESC, featured DESC, sadeem_pick DESC, name ASC "
+            "LIMIT ?"
+        )
         params.append(limit)
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -309,7 +328,7 @@ class StoreDB:
             JOIN apps_fts f ON a.id = f.id
             WHERE {' AND '.join(clauses)}
             ORDER BY bm25(apps_fts, 10.0, 10.0, 4.0, 4.0, 1.5, 1.5, 2.0, 2.0, 1.0),
-                     a.verified DESC, a.popular DESC
+                     a.popularity_rank DESC, a.verified DESC, a.popular DESC
             LIMIT ?
         """
         params.append(limit)
@@ -341,6 +360,8 @@ class StoreDB:
     def set_etag(self, cache_key: str, etag: str, payload: Any) -> None:
         raw = json.dumps(payload, ensure_ascii=False) if payload is not None else ""
         with self._lock:
+            if self._closed:
+                return
             self._conn.execute(
                 """
                 INSERT INTO etags (cache_key, etag, payload_json, updated_at)
@@ -361,6 +382,8 @@ class StoreDB:
 
     def set_kv(self, key: str, value: str) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._conn.execute(
                 """
                 INSERT INTO kv (key, value) VALUES (?, ?)

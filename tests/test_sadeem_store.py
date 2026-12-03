@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import zipfile
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -26,6 +27,8 @@ if SHARE_DIR not in sys.path:
     sys.path.insert(0, SHARE_DIR)
 
 from app import load_catalog, seed_catalog_into_db
+from backends.distrobox_backend import DistroboxBackend
+from backends.drivers_backend import DriversBackend, parse_lspci_mm_line, validate_rpm_package_names
 from backends.flatpak_backend import (
     parse_flatpak_permissions,
     parse_flatpak_progress_line,
@@ -138,6 +141,150 @@ class TestSQLiteFTS5(unittest.TestCase):
                 self.assertGreater(ts, 0)
             finally:
                 db.close()
+
+    def test_popularity_rank_sorting_beats_alphabetical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "pop.db"))
+            try:
+                db.upsert_apps(
+                    [
+                        {
+                            "id": "com.alpha.FourKTube",
+                            "backend": "flatpak",
+                            "name": "4KTUBE",
+                            "category": "AudioVideo",
+                            "popularity_rank": 0,
+                        },
+                        {
+                            "id": "com.adobe.Flash",
+                            "backend": "flatpak",
+                            "name": "Adobe Flash Player",
+                            "category": "AudioVideo",
+                            "popularity_rank": 0,
+                        },
+                        {
+                            "id": "com.obsproject.Studio",
+                            "backend": "flatpak",
+                            "name": "OBS Studio",
+                            "category": "AudioVideo",
+                            "verified": True,
+                            "popular": True,
+                            "popularity_rank": 9900,
+                        },
+                        {
+                            "id": "org.videolan.VLC",
+                            "backend": "flatpak",
+                            "name": "VLC",
+                            "category": "AudioVideo",
+                            "verified": True,
+                            "popular": True,
+                            "popularity_rank": 9400,
+                        },
+                    ]
+                )
+                rows = db.list_apps(category="AudioVideo", limit=10)
+                ids = [r["id"] for r in rows]
+                self.assertEqual(ids[:2], ["com.obsproject.Studio", "org.videolan.VLC"])
+            finally:
+                db.close()
+
+
+class TestPhase2DriversAndDistrobox(unittest.TestCase):
+    def test_lspci_mm_clean_parsing_no_quotes_or_flags(self):
+        line = '00:02.0 "VGA compatible controller" "Intel Corporation" "Iris Plus Graphics G7" -r07 -p00 "Acer Incorporated [ALI]" "Device 1429"'
+        parsed = parse_lspci_mm_line(line)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["slot"], "00:02.0")
+        self.assertEqual(parsed["class_name"], "VGA compatible controller")
+        self.assertEqual(parsed["vendor"], "Intel Corporation")
+        self.assertEqual(parsed["device"], "Iris Plus Graphics G7")
+        self.assertEqual(parsed["name"], "Intel Corporation Iris Plus Graphics G7")
+        self.assertNotIn('"', parsed["name"])
+        self.assertNotIn("-r07", parsed["name"])
+        self.assertNotIn("-p00", parsed["name"])
+
+    def test_drivers_backend_sanitization_and_mok_stdin(self):
+        self.assertEqual(
+            validate_rpm_package_names(["akmod-nvidia", "xorg-x11-drv-nvidia-cuda"]),
+            ["akmod-nvidia", "xorg-x11-drv-nvidia-cuda"],
+        )
+        for bad in (["-rf"], ["--force"], ["pkg;rm -rf /"], ["pkg$(id)"], [""]):
+            with self.assertRaises(ValueError):
+                validate_rpm_package_names(bad)
+
+        captured_calls = []
+
+        class _FakeProc:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                captured_calls.append(("stdin", input))
+                return ("ok", None)
+
+        def _fake_popen(argv, **kwargs):
+            captured_calls.append(("argv", list(argv)))
+            return _FakeProc()
+
+        # Password with leading/trailing spaces must NOT be stripped and never appear in argv
+        secret_pw = "  sadeem-mok-pw  "
+        db_drv = DriversBackend(
+            cmd_runner=lambda argv, _t: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""),
+            streaming_runner=lambda argv, **_kw: (0, "ok"),
+        )
+        ctx = _DummyTaskContext()
+        with unittest.mock.patch("backends.drivers_backend.os.path.exists", return_value=True):
+            res = db_drv.enroll_mok_key(secret_pw, ctx, popen_fn=_fake_popen)
+        self.assertTrue(res["ok"])
+        argv_call = next(v for k, v in captured_calls if k == "argv")
+        stdin_call = next(v for k, v in captured_calls if k == "stdin")
+        self.assertNotIn(secret_pw, " ".join(argv_call))
+        self.assertEqual(stdin_call, f"{secret_pw}\n{secret_pw}\n")
+
+        # Verify install_drivers does NOT hide errors (no || true)
+        failing_drv = DriversBackend(
+            streaming_runner=lambda argv, **_kw: (1, "rpm-ostree error: network down"),
+        )
+        with self.assertRaises(RuntimeError):
+            failing_drv.install_drivers(["akmod-nvidia"], ctx)
+
+    def test_distrobox_backend_and_davinci_recipe(self):
+        cat = load_catalog()
+        dbox_by_id = {a["id"]: a for a in cat.get("distrobox_apps", [])}
+        self.assertIn("davinci-resolve", dbox_by_id)
+        dav = dbox_by_id["davinci-resolve"]
+        self.assertEqual(dav["backend"], "distrobox")
+        self.assertTrue(dav["metadata"]["guided_installer"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "store.db"))
+            cmds = []
+
+            def _stream(argv, **_kw):
+                cmds.append(list(argv))
+                return 0, "ok"
+
+            dbox = DistroboxBackend(
+                db,
+                base_dir=os.path.join(tmp, "sadeem-store"),
+                cmd_runner=lambda argv, _t: subprocess.CompletedProcess(argv, 1, stdout="", stderr=""),
+                streaming_runner=_stream,
+            )
+
+            zip_path = os.path.join(tmp, "DaVinci_Resolve_19_Linux.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("DaVinci_Resolve_19_Linux.run", "#!/bin/sh\necho installed\n")
+
+            ctx = _DummyTaskContext()
+            res = dbox.install_davinci_resolve(dav, zip_path, ctx)
+            self.assertTrue(res["ok"])
+            self.assertTrue(dbox.is_installed("davinci-resolve"))
+            self.assertTrue(any("distrobox" in c and "create" in c for c in cmds))
+            self.assertTrue(any("distrobox-export" in c for c in cmds))
+
+            # Uninstall cleans state cleanly
+            dbox.uninstall("davinci-resolve", delete_data=False, task_ctx=ctx)
+            self.assertFalse(dbox.is_installed("davinci-resolve"))
+            db.close()
 
 
 class TestArchiveSecurityAndGitHubBackend(unittest.TestCase):

@@ -168,6 +168,8 @@ class DetailsPage(Adw.NavigationPage):
             sb_txt = t("details_sandbox_system")
         elif backend == "github":
             sb_txt = t("details_sandbox_userspace")
+        elif backend == "distrobox":
+            sb_txt = t("details_sandbox_distrobox")
         elif sb_raw == "partial":
             sb_txt = t("details_sandbox_partial")
         else:
@@ -176,7 +178,11 @@ class DetailsPage(Adw.NavigationPage):
         src_txt = (
             t("badge_source_system")
             if backend == "system"
-            else (t("badge_source_github") if backend == "github" else t("badge_source_flatpak"))
+            else (
+                t("badge_source_github")
+                if backend == "github"
+                else (t("badge_source_distrobox") if backend == "distrobox" else t("badge_source_flatpak"))
+            )
         )
 
         for lbl_key, val_txt in (
@@ -234,6 +240,18 @@ class DetailsPage(Adw.NavigationPage):
         # Tab 1: Overview
         ov_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         ov_box.set_margin_top(12)
+        meta = app.get("metadata") or {}
+        req_txt = localize_field(meta, "requirements")
+        if req_txt:
+            req_grp = Adw.PreferencesGroup()
+            req_row = Adw.ActionRow(title=t("davinci_req_badge"), subtitle=req_txt)
+            req_row.set_use_markup(False)
+            req_row.add_prefix(
+                Gtk.Image.new_from_icon_name(safe_icon_name(["dialog-information-symbolic"]))
+            )
+            req_grp.add(req_row)
+            ov_box.append(req_grp)
+
         desc_txt = localize_field(app, "description") or localize_field(app, "summary") or ""
         desc_lbl = Gtk.Label(label=desc_txt, xalign=0)
         desc_lbl.set_wrap(True)
@@ -292,6 +310,15 @@ class DetailsPage(Adw.NavigationPage):
             )
             pr.set_use_markup(False)
             pr.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["folder-symbolic"])))
+            perm_grp.add(pr)
+        elif backend == "distrobox":
+            cname = str((app.get("metadata") or {}).get("container_name") or "sadeem-box")
+            pr = Adw.ActionRow(
+                title=t("perm_distrobox_exec", container=cname),
+                subtitle=f"Distrobox: {cname}",
+            )
+            pr.set_use_markup(False)
+            pr.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["utilities-terminal-symbolic"])))
             perm_grp.add(pr)
         elif perms:
             for p in perms:

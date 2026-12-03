@@ -1,15 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Installed applications management page (Open / Permissions / Uninstall with delete data)."""
+"""Installed applications management page (Flatpak, GitHub user-space, Distrobox, Sadeem OS)."""
 
 from __future__ import annotations
 
-from typing import Any, Callable
+import os
+from typing import Any, Callable, Optional
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, Gio, Gtk
 
 from i18n import localize_field, t
 from ui.widgets import build_app_icon, build_page_header, build_source_badge, safe_icon_name
@@ -17,7 +18,7 @@ from utils import format_bytes
 
 
 class InstalledPage(Gtk.ScrolledWindow):
-    """Displays installed applications with actual sizes, source badges, and quick actions."""
+    """Displays installed applications with disk sizes, source badges, and source-aware actions."""
 
     def __init__(
         self,
@@ -26,21 +27,25 @@ class InstalledPage(Gtk.ScrolledWindow):
         on_launch_app: Callable[[dict[str, Any]], None],
         on_show_permissions: Callable[[dict[str, Any]], None],
         on_uninstall_app: Callable[[dict[str, Any]], None],
+        on_open_app_folder: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         super().__init__()
         self.set_vexpand(True)
+        self.set_overlay_scrolling(False)
         self.on_open_app = on_open_app
         self.on_launch_app = on_launch_app
         self.on_show_permissions = on_show_permissions
         self.on_uninstall_app = on_uninstall_app
+        self.on_open_app_folder = on_open_app_folder
 
         clamp = Adw.Clamp()
-        clamp.set_maximum_size(940)
+        clamp.set_maximum_size(960)
         clamp.set_tightening_threshold(640)
         self.set_child(clamp)
 
-        self._root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        self._root.set_margin_top(20)
+        self._root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        self._root.set_valign(Gtk.Align.START)
+        self._root.set_margin_top(14)
         self._root.set_margin_bottom(28)
         self._root.set_margin_start(20)
         self._root.set_margin_end(20)
@@ -62,13 +67,18 @@ class InstalledPage(Gtk.ScrolledWindow):
         self._root.append(self._group)
         self._rows: list[Gtk.Widget] = []
 
-        self._empty = Adw.StatusPage(
-            icon_name=safe_icon_name(["package-x-generic-symbolic", "folder-symbolic"]),
-            title=t("installed_empty_title"),
-            description=t("installed_empty_desc"),
-        )
-        self._empty.set_visible(False)
-        self._root.append(self._empty)
+        self._empty_lbl = Gtk.Label(label=t("installed_empty_title"), xalign=0)
+        self._empty_lbl.add_css_class("dim-label")
+        self._empty_lbl.set_visible(False)
+        self._root.append(self._empty_lbl)
+
+    def _default_open_folder(self, app: dict[str, Any]) -> None:
+        folder = str(app.get("install_dir") or "")
+        if folder and os.path.isdir(folder):
+            try:
+                Gio.AppInfo.launch_default_for_uri(f"file://{folder}", None)
+            except Exception:
+                pass
 
     def populate(self, apps: list[dict[str, Any]]) -> None:
         for r in self._rows:
@@ -78,13 +88,14 @@ class InstalledPage(Gtk.ScrolledWindow):
         self._count_lbl.set_text(t("installed_count", count=len(apps)))
         if not apps:
             self._group.set_visible(False)
-            self._empty.set_visible(True)
+            self._empty_lbl.set_visible(True)
             return
 
         self._group.set_visible(True)
-        self._empty.set_visible(False)
+        self._empty_lbl.set_visible(False)
 
         for app in apps:
+            backend = str(app.get("backend") or "flatpak")
             row = Adw.ActionRow()
             row.set_use_markup(False)
             row.set_activatable(True)
@@ -113,12 +124,21 @@ class InstalledPage(Gtk.ScrolledWindow):
             open_btn.connect("clicked", lambda _b, a=app: self.on_launch_app(a))
             suffix_box.append(open_btn)
 
-            perm_btn = Gtk.Button(label=t("btn_permissions"))
-            perm_btn.add_css_class("flat")
-            perm_btn.connect("clicked", lambda _b, a=app: self.on_show_permissions(a))
-            suffix_box.append(perm_btn)
+            # Show Permissions ONLY for Flatpak; show App Folder for user-space GitHub apps
+            if backend == "flatpak":
+                perm_btn = Gtk.Button(label=t("btn_permissions"))
+                perm_btn.add_css_class("flat")
+                perm_btn.connect("clicked", lambda _b, a=app: self.on_show_permissions(a))
+                suffix_box.append(perm_btn)
+            elif backend == "github" and app.get("install_dir"):
+                folder_btn = Gtk.Button(label=t("btn_app_folder"))
+                folder_btn.add_css_class("flat")
+                folder_cb = self.on_open_app_folder or self._default_open_folder
+                folder_btn.connect("clicked", lambda _b, a=app, cb=folder_cb: cb(a))
+                suffix_box.append(folder_btn)
 
-            if app.get("backend") != "system" and app.get("scope") != "system_bundled":
+            # Uninstall for Flatpak, user-space GitHub, and Distrobox apps
+            if backend in ("flatpak", "github", "distrobox") and app.get("scope") != "system_bundled":
                 rm_btn = Gtk.Button(
                     icon_name=safe_icon_name(["user-trash-symbolic", "edit-delete-symbolic"])
                 )

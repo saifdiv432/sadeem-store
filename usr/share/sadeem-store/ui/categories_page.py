@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Categories page with category selector chips and sorting."""
+"""Categories page with wrapped clickable category pills, popularity sort, and 2-column grid."""
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import gi
 
@@ -29,28 +29,32 @@ CATEGORIES = [
 
 
 class CategoriesPage(Gtk.ScrolledWindow):
-    """Browse applications by category with sort & filter controls."""
+    """Browse applications by category with true popularity sorting and 2-column grid."""
 
     def __init__(
         self,
         *,
         on_open_app: Callable[[dict[str, Any]], None],
         on_refresh_requested: Callable[[], None],
+        on_category_changed: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__()
         self.set_vexpand(True)
+        self.set_overlay_scrolling(False)
         self.on_open_app = on_open_app
         self.on_refresh_requested = on_refresh_requested
+        self.on_category_changed = on_category_changed
         self.selected_category = "All"
         self.sort_mode = "popular"  # popular | name | installed
 
         clamp = Adw.Clamp()
-        clamp.set_maximum_size(1120)
-        clamp.set_tightening_threshold(760)
+        clamp.set_maximum_size(1060)
+        clamp.set_tightening_threshold(720)
         self.set_child(clamp)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        root.set_margin_top(20)
+        root.set_valign(Gtk.Align.START)
+        root.set_margin_top(16)
         root.set_margin_bottom(28)
         root.set_margin_start(20)
         root.set_margin_end(20)
@@ -73,24 +77,29 @@ class CategoriesPage(Gtk.ScrolledWindow):
         top_bar.append(self._sort_dd)
         root.append(top_bar)
 
-        chips_scroll = Gtk.ScrolledWindow()
-        chips_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
-        self._chips_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        # Wrapped FlowBox so zero horizontal scrollbar ever covers category buttons
+        chips_flow = Gtk.FlowBox()
+        chips_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        chips_flow.set_homogeneous(True)
+        chips_flow.set_min_children_per_line(2)
+        chips_flow.set_max_children_per_line(5)
+        chips_flow.set_row_spacing(8)
+        chips_flow.set_column_spacing(8)
         self._chip_btns: dict[str, Gtk.Button] = {}
         for cat_id, i18n_key in CATEGORIES:
             btn = Gtk.Button(label=t(i18n_key))
             btn.add_css_class("sadeem-chip")
             btn.connect("clicked", lambda _b, cid=cat_id: self.set_category(cid))
-            self._chips_box.append(btn)
+            chips_flow.insert(btn, -1)
             self._chip_btns[cat_id] = btn
-        chips_scroll.set_child(self._chips_box)
-        root.append(chips_scroll)
+        root.append(chips_flow)
 
+        # 2-column uniform app grid
         self._flow = Gtk.FlowBox()
         self._flow.set_selection_mode(Gtk.SelectionMode.NONE)
         self._flow.set_homogeneous(True)
         self._flow.set_min_children_per_line(1)
-        self._flow.set_max_children_per_line(3)
+        self._flow.set_max_children_per_line(2)
         self._flow.set_row_spacing(12)
         self._flow.set_column_spacing(12)
         root.append(self._flow)
@@ -113,6 +122,8 @@ class CategoriesPage(Gtk.ScrolledWindow):
         self.selected_category = category or "All"
         self._update_chip_styles()
         self.on_refresh_requested()
+        if self.on_category_changed is not None:
+            self.on_category_changed(self.selected_category)
 
     def populate(
         self,
@@ -127,16 +138,19 @@ class CategoriesPage(Gtk.ScrolledWindow):
                 apps,
                 key=lambda a: (
                     0 if str(a.get("id", "")) in installed_ids else 1,
+                    -int(a.get("popularity_rank") or 0),
                     (localize_field(a, "name") or "").lower(),
                 ),
             )
         else:
+            # True popularity sorting via popularity_rank + verified tie-breaker
             ordered = sorted(
                 apps,
                 key=lambda a: (
-                    0 if a.get("featured") else 1,
-                    0 if a.get("sadeem_pick") else 1,
+                    -int(a.get("popularity_rank") or 0),
                     0 if a.get("popular") else 1,
+                    0 if a.get("verified") else 1,
+                    0 if a.get("sadeem_pick") else 1,
                     (localize_field(a, "name") or "").lower(),
                 ),
             )

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Updates page: strictly separated Section 1 (Apps) and Section 2 (System & Firmware)."""
+"""Updates page: compact top-aligned layout, single reboot banner, separated App & System updates."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
     ) -> None:
         super().__init__()
         self.set_vexpand(True)
+        self.set_overlay_scrolling(False)
         self.on_check_apps = on_check_apps
         self.on_update_all_apps = on_update_all_apps
         self.on_update_single_app = on_update_single_app
@@ -41,12 +42,13 @@ class UpdatesPage(Gtk.ScrolledWindow):
         self.on_reboot_now = on_reboot_now
 
         clamp = Adw.Clamp()
-        clamp.set_maximum_size(940)
+        clamp.set_maximum_size(960)
         clamp.set_tightening_threshold(640)
         self.set_child(clamp)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
-        root.set_margin_top(20)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        root.set_valign(Gtk.Align.START)
+        root.set_margin_top(14)
         root.set_margin_bottom(28)
         root.set_margin_start(20)
         root.set_margin_end(20)
@@ -60,9 +62,14 @@ class UpdatesPage(Gtk.ScrolledWindow):
             )
         )
 
-        # =====================================================================
-        # SECTION 1: APPLICATION UPDATES (Flatpak + GitHub, instant)
-        # =====================================================================
+        # Single clear reboot banner (no duplicate status row)
+        self._reboot_banner = Adw.Banner(title=t("updates_sys_pending_reboot"))
+        self._reboot_banner.set_button_label(t("updates_reboot_btn"))
+        self._reboot_banner.set_revealed(False)
+        self._reboot_banner.connect("button-clicked", lambda _b: self.on_reboot_now())
+        root.append(self._reboot_banner)
+
+        # SECTION 1: APPLICATION UPDATES (Flatpak + GitHub + Distrobox, instant)
         self._apps_group = Adw.PreferencesGroup(
             title=t("updates_apps_title"),
             description=t("updates_apps_desc"),
@@ -83,9 +90,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
         root.append(self._apps_group)
         self._app_rows: list[Gtk.Widget] = []
 
-        # =====================================================================
         # SECTION 2: SYSTEM & HARDWARE UPDATES (rpm-ostree + fwupdmgr)
-        # =====================================================================
         self._sys_group = Adw.PreferencesGroup(
             title=t("updates_sys_title"),
             description=t("updates_sys_desc"),
@@ -110,13 +115,6 @@ class UpdatesPage(Gtk.ScrolledWindow):
         self._sys_group.set_header_suffix(sys_header_btns)
         root.append(self._sys_group)
         self._sys_rows: list[Gtk.Widget] = []
-
-        # Reboot banner row (hidden unless staged/completed)
-        self._reboot_banner = Adw.Banner(title=t("updates_sys_pending_reboot"))
-        self._reboot_banner.set_button_label(t("updates_reboot_btn"))
-        self._reboot_banner.set_revealed(False)
-        self._reboot_banner.connect("button-clicked", lambda _b: self.on_reboot_now())
-        root.append(self._reboot_banner)
 
         # System Changelog expander
         self._changelog_exp = Gtk.Expander(label=t("updates_sys_changelog"))
@@ -197,23 +195,17 @@ class UpdatesPage(Gtk.ScrolledWindow):
             st_row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["dialog-warning-symbolic"])))
             self._sys_group.add(st_row)
             self._sys_rows.append(st_row)
-        elif guard == "pending_reboot":
-            st_row = Adw.ActionRow(title=t("updates_sys_pending_reboot"))
-            st_row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["system-reboot-symbolic"])))
-            self._sys_group.add(st_row)
-            self._sys_rows.append(st_row)
-        elif info.get("has_updates"):
-            st_row = Adw.ActionRow(title=t("updates_sys_avail"))
-            st_row.add_prefix(
-                Gtk.Image.new_from_icon_name(safe_icon_name(["software-update-available-symbolic"]))
-            )
-            self._sys_group.add(st_row)
-            self._sys_rows.append(st_row)
-        else:
-            st_row = Adw.ActionRow(title=t("updates_sys_none"))
-            st_row.add_prefix(
-                Gtk.Image.new_from_icon_name(safe_icon_name(["emblem-ok-symbolic", "object-select-symbolic"]))
-            )
+        elif guard != "pending_reboot":
+            if info.get("has_updates"):
+                st_row = Adw.ActionRow(title=t("updates_sys_avail"))
+                st_row.add_prefix(
+                    Gtk.Image.new_from_icon_name(safe_icon_name(["software-update-available-symbolic"]))
+                )
+            else:
+                st_row = Adw.ActionRow(title=t("updates_sys_none"))
+                st_row.add_prefix(
+                    Gtk.Image.new_from_icon_name(safe_icon_name(["emblem-ok-symbolic", "object-select-symbolic"]))
+                )
             self._sys_group.add(st_row)
             self._sys_rows.append(st_row)
 

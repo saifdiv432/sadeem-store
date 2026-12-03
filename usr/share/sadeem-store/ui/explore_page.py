@@ -1,15 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Explore page: featured spotlight, Sadeem picks, quick categories, popular Flatpaks, and search mode."""
+"""Explore page: rotating Adw.Carousel banner, 2-row category pills, 2-column grids, and search."""
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, GLib, Gtk
 
 from i18n import localize_field, t
 from ui.widgets import build_app_card, build_app_icon, build_source_badge, safe_icon_name
@@ -37,16 +37,21 @@ class ExplorePage(Gtk.ScrolledWindow):
     ) -> None:
         super().__init__()
         self.set_vexpand(True)
+        self.set_overlay_scrolling(False)
         self.on_open_app = on_open_app
         self.on_select_category = on_select_category
+        self._carousel: Optional[Adw.Carousel] = None
+        self._carousel_timer_id: Optional[int] = None
+        self._carousel_hovered = False
 
         clamp = Adw.Clamp()
-        clamp.set_maximum_size(1120)
-        clamp.set_tightening_threshold(760)
+        clamp.set_maximum_size(1060)
+        clamp.set_tightening_threshold(720)
         self.set_child(clamp)
 
         self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
-        self.root.set_margin_top(20)
+        self.root.set_valign(Gtk.Align.START)
+        self.root.set_margin_top(16)
         self.root.set_margin_bottom(28)
         self.root.set_margin_start(20)
         self.root.set_margin_end(20)
@@ -55,11 +60,9 @@ class ExplorePage(Gtk.ScrolledWindow):
         self._stack = Gtk.Stack()
         self.root.append(self._stack)
 
-        # Home mode
-        self._home_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24)
+        self._home_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
         self._stack.add_named(self._home_box, "home")
 
-        # Search mode
         self._search_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         self._search_header = Gtk.Label(xalign=0)
         self._search_header.add_css_class("title-2")
@@ -68,13 +71,7 @@ class ExplorePage(Gtk.ScrolledWindow):
         self._search_box.append(self._search_header)
         self._search_box.append(self._search_sub)
 
-        self._search_flow = Gtk.FlowBox()
-        self._search_flow.set_selection_mode(Gtk.SelectionMode.NONE)
-        self._search_flow.set_homogeneous(True)
-        self._search_flow.set_min_children_per_line(1)
-        self._search_flow.set_max_children_per_line(3)
-        self._search_flow.set_row_spacing(12)
-        self._search_flow.set_column_spacing(12)
+        self._search_flow = self._create_two_col_flow()
         self._search_box.append(self._search_flow)
 
         self._search_empty = Adw.StatusPage(
@@ -87,6 +84,47 @@ class ExplorePage(Gtk.ScrolledWindow):
 
         self._stack.add_named(self._search_box, "search")
         self._stack.set_visible_child_name("home")
+
+        self.connect("destroy", lambda *_a: self.stop_carousel_timer())
+
+    def stop_carousel_timer(self) -> None:
+        if self._carousel_timer_id is not None:
+            try:
+                GLib.source_remove(self._carousel_timer_id)
+            except Exception:
+                pass
+            self._carousel_timer_id = None
+
+    def _start_carousel_timer(self) -> None:
+        self.stop_carousel_timer()
+        if self._carousel is None or self._carousel.get_n_pages() <= 1:
+            return
+
+        def _tick() -> bool:
+            if self._carousel is None:
+                self._carousel_timer_id = None
+                return False
+            if self._carousel_hovered:
+                return True
+            n = self._carousel.get_n_pages()
+            if n <= 1:
+                return True
+            cur = int(round(self._carousel.get_position()))
+            nxt = (cur + 1) % n
+            self._carousel.scroll_to(self._carousel.get_nth_page(nxt), True)
+            return True
+
+        self._carousel_timer_id = GLib.timeout_add_seconds(8, _tick)
+
+    def _create_two_col_flow(self) -> Gtk.FlowBox:
+        flow = Gtk.FlowBox()
+        flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        flow.set_homogeneous(True)
+        flow.set_min_children_per_line(1)
+        flow.set_max_children_per_line(2)
+        flow.set_row_spacing(12)
+        flow.set_column_spacing(12)
+        return flow
 
     def _clear_box(self, box: Gtk.Box) -> None:
         child = box.get_first_child()
@@ -103,13 +141,7 @@ class ExplorePage(Gtk.ScrolledWindow):
             child = nxt
 
     def _make_grid(self, apps: list[dict[str, Any]], installed_ids: set[str], update_ids: set[str]) -> Gtk.FlowBox:
-        flow = Gtk.FlowBox()
-        flow.set_selection_mode(Gtk.SelectionMode.NONE)
-        flow.set_homogeneous(True)
-        flow.set_min_children_per_line(1)
-        flow.set_max_children_per_line(3)
-        flow.set_row_spacing(12)
-        flow.set_column_spacing(12)
+        flow = self._create_two_col_flow()
         for app in apps:
             aid = str(app.get("id", ""))
             card = build_app_card(
@@ -124,42 +156,60 @@ class ExplorePage(Gtk.ScrolledWindow):
     def populate_home(
         self,
         *,
-        featured: dict[str, Any] | None,
+        featured_slides: list[dict[str, Any]],
         picks: list[dict[str, Any]],
         popular: list[dict[str, Any]],
         installed_ids: set[str],
         update_ids: set[str],
     ) -> None:
         self._stack.set_visible_child_name("home")
+        self.stop_carousel_timer()
+        self._carousel = None
         self._clear_box(self._home_box)
 
-        if featured:
-            self._home_box.append(self._build_hero(featured))
+        # 1. Rotating Featured Carousel (preferring non-installed apps first)
+        ordered_slides = sorted(
+            featured_slides,
+            key=lambda a: (1 if str(a.get("id", "")) in installed_ids else 0),
+        )[:6]
+        if ordered_slides:
+            self._home_box.append(self._build_carousel_section(ordered_slides))
+            self._start_carousel_timer()
 
-        # Quick category chips
+        # 2. Quick Categories (clean wrapped FlowBox — zero horizontal scrollbar overlap)
         cat_section = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         cat_lbl = Gtk.Label(label=t("explore_quick_cats"), xalign=0)
         cat_lbl.add_css_class("title-3")
         cat_section.append(cat_lbl)
 
-        chips_scroll = Gtk.ScrolledWindow()
-        chips_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
-        chips_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cat_flow = Gtk.FlowBox()
+        cat_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        cat_flow.set_homogeneous(True)
+        cat_flow.set_min_children_per_line(2)
+        cat_flow.set_max_children_per_line(4)
+        cat_flow.set_row_spacing(8)
+        cat_flow.set_column_spacing(8)
         for cat_id, i18n_key, icon_name in QUICK_CATEGORIES:
             btn = Gtk.Button()
             btn.add_css_class("sadeem-chip")
             inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            inner.set_halign(Gtk.Align.CENTER)
             inner.append(Gtk.Image.new_from_icon_name(safe_icon_name([icon_name])))
             inner.append(Gtk.Label(label=t(i18n_key)))
             btn.set_child(inner)
             btn.connect("clicked", lambda _b, c=cat_id: self.on_select_category(c))
-            chips_row.append(btn)
-        chips_scroll.set_child(chips_row)
-        cat_section.append(chips_scroll)
+            cat_flow.insert(btn, -1)
+        cat_section.append(cat_flow)
         self._home_box.append(cat_section)
 
-        # Sadeem Picks
-        if picks:
+        # 3. Sadeem Picks (hide built-in system apps and place non-installed apps first)
+        filtered_picks = [
+            a for a in picks
+            if a.get("backend") != "system" and str(a.get("id", "")) not in installed_ids
+        ]
+        if not filtered_picks:
+            filtered_picks = [a for a in picks if a.get("backend") != "system"]
+        if filtered_picks:
             sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             h = Gtk.Label(label=t("explore_sadeem_picks"), xalign=0)
             h.add_css_class("title-3")
@@ -168,11 +218,18 @@ class ExplorePage(Gtk.ScrolledWindow):
             sub.add_css_class("caption")
             sec.append(h)
             sec.append(sub)
-            sec.append(self._make_grid(picks, installed_ids, update_ids))
+            sec.append(self._make_grid(filtered_picks[:8], installed_ids, update_ids))
             self._home_box.append(sec)
 
-        # Popular on Flathub
-        if popular:
+        # 4. Popular on Flathub (non-installed first, 2-column grid)
+        filtered_pop = sorted(
+            [a for a in popular if a.get("backend") != "system"],
+            key=lambda a: (
+                1 if str(a.get("id", "")) in installed_ids else 0,
+                -int(a.get("popularity_rank") or 0),
+            ),
+        )
+        if filtered_pop:
             sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             h = Gtk.Label(label=t("explore_popular"), xalign=0)
             h.add_css_class("title-3")
@@ -181,12 +238,78 @@ class ExplorePage(Gtk.ScrolledWindow):
             sub.add_css_class("caption")
             sec.append(h)
             sec.append(sub)
-            sec.append(self._make_grid(popular, installed_ids, update_ids))
+            sec.append(self._make_grid(filtered_pop[:12], installed_ids, update_ids))
             self._home_box.append(sec)
 
-    def _build_hero(self, app: dict[str, Any]) -> Gtk.Box:
+    def _build_carousel_section(self, slides: list[dict[str, Any]]) -> Gtk.Box:
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        carousel = Adw.Carousel()
+        carousel.set_allow_mouse_drag(True)
+        carousel.set_allow_long_swipes(True)
+        carousel.set_spacing(12)
+        self._carousel = carousel
+
+        for idx, app in enumerate(slides):
+            carousel.append(self._build_hero_slide(app, idx))
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("enter", lambda *_a: setattr(self, "_carousel_hovered", True))
+        motion.connect("leave", lambda *_a: setattr(self, "_carousel_hovered", False))
+        carousel.add_controller(motion)
+
+        overlay = Gtk.Overlay()
+        overlay.set_child(carousel)
+
+        if len(slides) > 1:
+            prev_btn = Gtk.Button(
+                icon_name=safe_icon_name(["go-previous-symbolic"])
+            )
+            prev_btn.add_css_class("flat")
+            prev_btn.add_css_class("sadeem-carousel-nav")
+            prev_btn.set_halign(Gtk.Align.START)
+            prev_btn.set_valign(Gtk.Align.CENTER)
+            prev_btn.set_margin_start(8)
+            prev_btn.connect("clicked", lambda _b: self._step_carousel(-1))
+            overlay.add_overlay(prev_btn)
+
+            next_btn = Gtk.Button(
+                icon_name=safe_icon_name(["go-next-symbolic"])
+            )
+            next_btn.add_css_class("flat")
+            next_btn.add_css_class("sadeem-carousel-nav")
+            next_btn.set_halign(Gtk.Align.END)
+            next_btn.set_valign(Gtk.Align.CENTER)
+            next_btn.set_margin_end(8)
+            next_btn.connect("clicked", lambda _b: self._step_carousel(1))
+            overlay.add_overlay(next_btn)
+
+        wrap.append(overlay)
+
+        if len(slides) > 1:
+            dots = Adw.CarouselIndicatorDots()
+            dots.set_carousel(carousel)
+            dots.set_halign(Gtk.Align.CENTER)
+            wrap.append(dots)
+
+        return wrap
+
+    def _step_carousel(self, delta: int) -> None:
+        if self._carousel is None:
+            return
+        n = self._carousel.get_n_pages()
+        if n <= 1:
+            return
+        cur = int(round(self._carousel.get_position()))
+        nxt = (cur + delta) % n
+        self._carousel.scroll_to(self._carousel.get_nth_page(nxt), True)
+
+    def _build_hero_slide(self, app: dict[str, Any], idx: int) -> Gtk.Box:
         hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
         hero.add_css_class("sadeem-hero-card")
+        hero.add_css_class(f"sadeem-hero-slide-{idx % 6}")
+        hero.set_margin_start(36)
+        hero.set_margin_end(36)
 
         icon = build_app_icon(app, size=76)
         icon.set_valign(Gtk.Align.CENTER)
@@ -208,6 +331,7 @@ class ExplorePage(Gtk.ScrolledWindow):
 
         summary = Gtk.Label(label=localize_field(app, "summary"), xalign=0)
         summary.set_wrap(True)
+        summary.set_lines(2)
         col.append(summary)
 
         hero.append(col)
@@ -226,6 +350,7 @@ class ExplorePage(Gtk.ScrolledWindow):
         installed_ids: set[str],
         update_ids: set[str],
     ) -> None:
+        self.stop_carousel_timer()
         self._stack.set_visible_child_name("search")
         self._search_header.set_text(f"{t('search_results_title')}: «{query}»")
         self._search_sub.set_text(t("search_results_count", count=len(apps)))

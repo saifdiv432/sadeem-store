@@ -45,6 +45,34 @@ SADEEM_STORE_CSS = """
     color: #ffffff;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
 }
+.sadeem-hero-slide-0 {
+    background: linear-gradient(135deg, #5d1d34 0%, #3a1f3c 52%, #1d4e56 100%);
+}
+.sadeem-hero-slide-1 {
+    background: linear-gradient(135deg, #1b4d5c 0%, #243b55 55%, #4a2346 100%);
+}
+.sadeem-hero-slide-2 {
+    background: linear-gradient(135deg, #2b4c3f 0%, #1e3c4c 55%, #4b233d 100%);
+}
+.sadeem-hero-slide-3 {
+    background: linear-gradient(135deg, #3c2b59 0%, #273752 55%, #165552 100%);
+}
+.sadeem-hero-slide-4 {
+    background: linear-gradient(135deg, #622737 0%, #3e2845 55%, #234d5b 100%);
+}
+.sadeem-hero-slide-5 {
+    background: linear-gradient(135deg, #184e4a 0%, #2a3a50 55%, #5c223b 100%);
+}
+.sadeem-carousel-nav {
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    border-radius: 9999px;
+    min-width: 34px;
+    min-height: 34px;
+}
+.sadeem-carousel-nav:hover {
+    background-color: rgba(255, 255, 255, 0.26);
+}
 .sadeem-hero-badge {
     background-color: rgba(255, 255, 255, 0.18);
     color: #ffffff;
@@ -94,6 +122,11 @@ SADEEM_STORE_CSS = """
     background-color: rgba(53, 132, 228, 0.16);
     color: #62a0ea;
     border: 1px solid rgba(53, 132, 228, 0.35);
+}
+.sadeem-source-distrobox {
+    background-color: rgba(145, 65, 172, 0.18);
+    color: #c061cb;
+    border: 1px solid rgba(145, 65, 172, 0.38);
 }
 .sadeem-state-installed {
     background-color: rgba(38, 162, 105, 0.16);
@@ -258,6 +291,9 @@ def build_source_badge(app: dict[str, Any]) -> Gtk.Box:
     elif backend == "github":
         label_txt = t("badge_source_github")
         css_cls = "sadeem-source-github"
+    elif backend == "distrobox":
+        label_txt = t("badge_source_distrobox")
+        css_cls = "sadeem-source-distrobox"
     else:
         label_txt = t("badge_source_flatpak")
         css_cls = "sadeem-source-flatpak"

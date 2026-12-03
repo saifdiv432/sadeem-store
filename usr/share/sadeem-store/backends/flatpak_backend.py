@@ -425,19 +425,15 @@ class FlatpakBackend:
                 return cached_payload
             raise
 
-    def sync_popular_from_api(self, limit: int = 24) -> list[dict[str, Any]]:
-        """Fetch popular apps from Flathub API v2 and merge into SQLite cache."""
-        try:
-            data = self._flathub_request(
-                f"/collection/popular?page=1&per_page={int(limit)}",
-                cache_key=f"flathub:popular:{limit}",
-            )
-        except Exception:
-            return self.db.list_apps(backend="flatpak", popular_only=True, limit=limit)
-
-        hits = data.get("hits", []) if isinstance(data, dict) else []
+    def _hits_to_apps(
+        self,
+        hits: list[Any],
+        *,
+        base_rank: int = 0,
+        mark_popular: bool = False,
+    ) -> list[dict[str, Any]]:
         apps: list[dict[str, Any]] = []
-        for h in hits:
+        for idx, h in enumerate(hits):
             if not isinstance(h, dict):
                 continue
             app_id = str(h.get("app_id") or "").strip()
@@ -445,6 +441,8 @@ class FlatpakBackend:
                 continue
             cats = [CATEGORY_MAP.get(c, c) for c in (h.get("categories") or [])]
             cat = cats[0] if cats else "Utility"
+            verified = bool(h.get("verification_verified"))
+            rank = max(1, base_rank - idx * 10 + (50 if verified else 0)) if base_rank > 0 else 0
             apps.append(
                 {
                     "id": app_id,
@@ -457,13 +455,51 @@ class FlatpakBackend:
                     "icon": app_id,
                     "icon_url": str(h.get("icon") or ""),
                     "source_label": "Flathub",
-                    "verified": bool(h.get("verification_verified")),
-                    "popular": True,
+                    "verified": verified,
+                    "popular": mark_popular,
+                    "popularity_rank": rank,
                 }
             )
-        if apps:
-            self.db.upsert_apps(apps)
         return apps
+
+    def sync_popular_from_api(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Fetch popular & trending apps from Flathub API v2 and merge popularity ranks into SQLite."""
+        collected: list[dict[str, Any]] = []
+        for endpoint, cache_key, base_rank in (
+            (f"/collection/popular?page=1&per_page={int(limit)}", f"flathub:popular:{limit}", 10000),
+            (f"/collection/trending?page=1&per_page={int(limit)}", f"flathub:trending:{limit}", 7000),
+        ):
+            try:
+                data = self._flathub_request(endpoint, cache_key=cache_key)
+                hits = data.get("hits", []) if isinstance(data, dict) else []
+                apps = self._hits_to_apps(hits, base_rank=base_rank, mark_popular=True)
+                if apps:
+                    self.db.upsert_apps(apps)
+                    if base_rank == 10000:
+                        collected = apps
+            except Exception:
+                continue
+
+        if collected:
+            return collected
+        return self.db.list_apps(backend="flatpak", popular_only=True, limit=limit)
+
+    def sync_category_from_api(self, category: str, limit: int = 30) -> list[dict[str, Any]]:
+        """Fetch top apps for a Flathub category so 'Most Popular' sorts by true popularity."""
+        if not category or category == "All":
+            return self.sync_popular_from_api(limit=limit)
+        try:
+            data = self._flathub_request(
+                f"/collection/category/{category}?page=1&per_page={int(limit)}",
+                cache_key=f"flathub:cat:{category}:{limit}",
+            )
+            hits = data.get("hits", []) if isinstance(data, dict) else []
+            apps = self._hits_to_apps(hits, base_rank=6000, mark_popular=False)
+            if apps:
+                self.db.upsert_apps(apps)
+            return apps
+        except Exception:
+            return []
 
     def fetch_app_details(self, app_id: str) -> Optional[dict[str, Any]]:
         """Enrich app details from Flathub API v2 `/appstream/{app_id}` + local permissions."""

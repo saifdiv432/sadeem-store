@@ -14,8 +14,10 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from gi.repository import Adw, Gio, GLib, Gtk
 
+from backends.distrobox_backend import DistroboxBackend
+from backends.drivers_backend import DriversBackend
 from backends.flatpak_backend import FlatpakBackend
 from backends.github_backend import GitHubBackend
 from backends.queue_manager import QueueManager, QueueTask
@@ -27,7 +29,7 @@ from ui.details_page import DetailsPage
 from ui.drivers_page import DriversPage
 from ui.explore_page import ExplorePage
 from ui.installed_page import InstalledPage
-from ui.queue_drawer import QueueDrawer
+from ui.queue_drawer import QueuePopover
 from ui.sadeem_apps_page import SadeemAppsPage
 from ui.updates_page import UpdatesPage
 from ui.widgets import ensure_css_loaded, safe_icon_name, show_uninstall_dialog
@@ -46,7 +48,7 @@ def load_catalog(path: str = CATALOG_PATH) -> dict[str, Any]:
 def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str, Any]]:
     """Load catalog.json entries into SQLite FTS5 cache and return all catalog items."""
     items: list[dict[str, Any]] = []
-    for key in ("sadeem_apps", "third_party_apps", "flathub_picks"):
+    for key in ("sadeem_apps", "third_party_apps", "distrobox_apps", "flathub_picks"):
         group = catalog.get(key) or []
         if isinstance(group, list):
             for entry in group:
@@ -58,7 +60,7 @@ def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str,
 
 
 class SadeemStoreWindow(Adw.ApplicationWindow):
-    """Main Sadeem Store window with NavigationSplitView, always-open search, and queue drawer."""
+    """Main Sadeem Store window with NavigationSplitView, always-open search, and queue popover."""
 
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app, title=t("app_title"))
@@ -74,30 +76,31 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
         self.flatpak = FlatpakBackend(self.db)
         self.github = GitHubBackend(self.db)
+        self.distrobox = DistroboxBackend(self.db)
+        self.drivers = DriversBackend()
         self.system = SystemBackend()
         self.queue_mgr = QueueManager(ui_dispatch=GLib.idle_add)
         self.queue_mgr.add_listener(self._on_queue_changed)
 
         self._installed_flatpaks: dict[str, dict[str, Any]] = {}
         self._installed_github: dict[str, dict[str, Any]] = {}
+        self._installed_distrobox: dict[str, dict[str, Any]] = {}
         self._app_updates: list[dict[str, Any]] = []
         self._sys_status: dict[str, Any] = {}
-        self._source_filter = "all"  # all | flatpak | github | system
+        self._source_filter = "all"  # all | flatpak | github | distrobox | system
         self._verified_only = False
         self._active_nav = "explore"
         self._search_timer_id: Optional[int] = None
         self._current_detail_app: Optional[dict[str, Any]] = None
+        self._closing = False
 
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
 
         self._build_ui()
-        self._queue_drawer = QueueDrawer(self, self.queue_mgr)
-
         self._setup_shortcuts()
         self.connect("close-request", self._on_close_request)
 
-        # Populate immediately from SQLite + catalog, then refresh AppStream/installed async
         self._refresh_all_views()
         self._bootstrap_async()
 
@@ -109,7 +112,6 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._split = Adw.NavigationSplitView()
         self._toast_overlay.set_child(self._split)
 
-        # Sidebar
         sidebar_toolbar = Adw.ToolbarView()
         sb_header = Adw.HeaderBar()
         sb_title = Adw.WindowTitle(title=t("app_title"), subtitle="Sadeem 45")
@@ -155,7 +157,6 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         sidebar_page = Adw.NavigationPage(title=t("app_title"), child=sidebar_toolbar)
         self._split.set_sidebar(sidebar_page)
 
-        # Content NavigationView (root browse page + pushed DetailsPage)
         self._nav_view = Adw.NavigationView()
         content_page = Adw.NavigationPage(title=t("app_title"), child=self._nav_view)
         self._split.set_content(content_page)
@@ -164,7 +165,6 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         hbar = Adw.HeaderBar()
         browse_toolbar.add_top_bar(hbar)
 
-        # Always-open wide search bar + filter popover in HeaderBar
         search_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         search_box.set_hexpand(True)
 
@@ -183,9 +183,11 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
         hbar.set_title_widget(search_box)
 
-        # Queue button with live active badge
-        self._queue_btn = Gtk.Button()
+        # Always-working Gtk.MenuButton + QueuePopover for Download Manager
+        self._queue_popover = QueuePopover(self.queue_mgr)
+        self._queue_btn = Gtk.MenuButton()
         self._queue_btn.set_tooltip_text(t("queue_btn_tooltip"))
+        self._queue_btn.set_popover(self._queue_popover)
         q_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         q_inner.append(Gtk.Image.new_from_icon_name(safe_icon_name(["folder-download-symbolic"])))
         self._queue_badge = Gtk.Label(label="0")
@@ -193,10 +195,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._queue_badge.set_visible(False)
         q_inner.append(self._queue_badge)
         self._queue_btn.set_child(q_inner)
-        self._queue_btn.connect("clicked", lambda _b: self._queue_drawer.present())
         hbar.pack_end(self._queue_btn)
 
-        # Menu (⋮) button
         menu_btn = Gtk.MenuButton()
         menu_btn.set_icon_name(safe_icon_name(["open-menu-symbolic"]))
         menu_model = Gio.Menu()
@@ -210,7 +210,6 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
         self._register_window_actions()
 
-        # Main stack of pages
         self._page_stack = Gtk.Stack()
         self._page_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
 
@@ -222,6 +221,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._categories_page = CategoriesPage(
             on_open_app=self.open_app_details,
             on_refresh_requested=self._refresh_categories_page,
+            on_category_changed=self._sync_category_async,
         )
         self._installed_page = InstalledPage(
             on_open_app=self.open_app_details,
@@ -238,7 +238,12 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             on_cancel_system=self.cancel_system_update,
             on_reboot_now=self.prompt_reboot,
         )
-        self._drivers_page = DriversPage()
+        self._drivers_page = DriversPage(
+            drivers_backend=self.drivers,
+            queue_mgr=self.queue_mgr,
+            on_reboot_prompt=self.prompt_reboot,
+            on_toast=self._show_toast,
+        )
 
         self._page_stack.add_named(self._explore_page, "explore")
         self._page_stack.add_named(self._sadeem_page, "sadeem")
@@ -275,6 +280,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             ("all", "filter_all"),
             ("flatpak", "filter_flathub"),
             ("github", "filter_github"),
+            ("distrobox", "filter_distrobox"),
             ("system", "filter_sadeem"),
         ):
             chk = Gtk.CheckButton(label=t(i18n_key))
@@ -355,6 +361,13 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._sidebar_list.select_row(self._nav_rows["categories"])
         self._categories_page.set_category(category)
 
+    def _sync_category_async(self, category: str) -> None:
+        def _worker() -> None:
+            self.flatpak.sync_category_from_api(category, limit=30)
+            GLib.idle_add(self._refresh_categories_page)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _on_search_changed(self, _entry: Gtk.SearchEntry) -> None:
         if self._search_timer_id is not None:
             GLib.source_remove(self._search_timer_id)
@@ -389,7 +402,6 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             self._all_update_ids(),
         )
 
-        # Also query Flathub remote search if searching Flathub/All
         if self._source_filter in ("all", "flatpak") and len(q) >= 2:
             def _remote_worker(query_str: str = q) -> None:
                 remote = self.flatpak.search_remote(query_str, limit=20)
@@ -417,7 +429,11 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             threading.Thread(target=_remote_worker, daemon=True).start()
 
     def _all_installed_ids(self) -> set[str]:
-        ids = set(self._installed_flatpaks.keys()) | set(self._installed_github.keys())
+        ids = (
+            set(self._installed_flatpaks.keys())
+            | set(self._installed_github.keys())
+            | set(self._installed_distrobox.keys())
+        )
         for app in self.catalog_items:
             if app.get("backend") == "system":
                 ids.add(str(app["id"]))
@@ -430,11 +446,22 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
     def _bootstrap_async(self) -> None:
         def _worker() -> None:
-            self.flatpak.index_local_appstream(force=False)
-            self.flatpak.sync_popular_from_api(limit=24)
-            self._installed_flatpaks = self.flatpak.list_installed()
-            self._installed_github = self.github.list_installed()
-            GLib.idle_add(self._refresh_all_views)
+            try:
+                if self._closing:
+                    return
+                self.flatpak.index_local_appstream(force=False)
+                if self._closing:
+                    return
+                self.flatpak.sync_popular_from_api(limit=30)
+                if self._closing:
+                    return
+                self._installed_flatpaks = self.flatpak.list_installed()
+                self._installed_github = self.github.list_installed()
+                self._installed_distrobox = self.distrobox.list_installed()
+                if not self._closing:
+                    GLib.idle_add(self._refresh_all_views)
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -442,6 +469,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         def _worker() -> None:
             self._installed_flatpaks = self.flatpak.list_installed()
             self._installed_github = self.github.list_installed()
+            self._installed_distrobox = self.distrobox.list_installed()
             GLib.idle_add(self._refresh_installed_page)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -452,28 +480,40 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
         q = (self._search_entry.get_text() or "").strip()
         if not q:
-            feat_id = str(self.catalog.get("featured_id") or "zapfast")
-            featured = self.db.get_app(feat_id)
+            slide_ids = self.catalog.get("carousel_featured_ids") or [
+                "com.obsproject.Studio",
+                "org.blender.Blender",
+                "org.kde.krita",
+                "org.localsend.localsend_app",
+                "md.obsidian.Obsidian",
+                "davinci-resolve",
+            ]
+            slides: list[dict[str, Any]] = []
+            for sid in slide_ids:
+                app_doc = self.db.get_app(str(sid))
+                if app_doc:
+                    slides.append(app_doc)
+
             picks = self.db.list_apps(
                 backend=self._source_filter,
                 verified_only=self._verified_only,
                 sadeem_pick_only=True,
-                limit=15,
+                limit=20,
             )
             popular = self.db.list_apps(
                 backend=self._source_filter,
                 verified_only=self._verified_only,
                 popular_only=True,
-                limit=18,
+                limit=24,
             )
             if not popular:
                 popular = self.db.list_apps(
                     backend="flatpak" if self._source_filter == "all" else self._source_filter,
                     verified_only=self._verified_only,
-                    limit=18,
+                    limit=24,
                 )
             self._explore_page.populate_home(
-                featured=featured,
+                featured_slides=slides,
                 picks=picks,
                 popular=popular,
                 installed_ids=inst_ids,
@@ -510,6 +550,15 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             merged.append(base)
             seen.add(aid)
 
+        for aid, inst in self._installed_distrobox.items():
+            if aid in seen:
+                continue
+            base = dict(self.db.get_app(aid) or {})
+            base.update(inst)
+            base["scope"] = "container"
+            merged.append(base)
+            seen.add(aid)
+
         for app in self.catalog_items:
             aid = str(app.get("id", ""))
             if app.get("backend") == "github" and aid not in seen and self.github.is_installed(app):
@@ -540,6 +589,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             enriched.update(self._installed_flatpaks[aid])
         elif aid in self._installed_github:
             enriched.update(self._installed_github[aid])
+        elif aid in self._installed_distrobox:
+            enriched.update(self._installed_distrobox[aid])
         elif app.get("backend") == "github":
             enriched["scope"] = self.github.get_install_scope(app)
 
@@ -600,14 +651,129 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         if backend in ("flatpak", "github"):
             threading.Thread(target=_enrich_worker, daemon=True).start()
 
+    def _open_davinci_guided_dialog(self, app: dict[str, Any]) -> None:
+        """2-step guided DaVinci Resolve installer (Blackmagic page + local .zip selection)."""
+        meta = app.get("metadata") or {}
+        dl_url = str(meta.get("download_page_url") or "https://www.blackmagicdesign.com/products/davinciresolve")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_margin_top(16)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+
+        intro = Gtk.Label(label=t("davinci_guided_desc"), xalign=0)
+        intro.set_wrap(True)
+        intro.add_css_class("dim-label")
+        box.append(intro)
+
+        grp = Adw.PreferencesGroup()
+
+        step1_row = Adw.ActionRow(
+            title=t("davinci_step1_title"),
+            subtitle=t("davinci_step1_desc"),
+        )
+        step1_row.set_use_markup(False)
+        open_dl_btn = Gtk.Button(label=t("davinci_open_download"))
+        open_dl_btn.add_css_class("pill")
+        open_dl_btn.set_valign(Gtk.Align.CENTER)
+        open_dl_btn.connect("clicked", lambda _b: Gio.AppInfo.launch_default_for_uri(dl_url, None))
+        step1_row.add_suffix(open_dl_btn)
+        grp.add(step1_row)
+
+        step2_row = Adw.ActionRow(
+            title=t("davinci_step2_title"),
+            subtitle=t("davinci_step2_desc"),
+        )
+        step2_row.set_use_markup(False)
+        choose_btn = Gtk.Button(label=t("davinci_choose_zip"))
+        choose_btn.add_css_class("sadeem-install-btn")
+        choose_btn.set_valign(Gtk.Align.CENTER)
+        step2_row.add_suffix(choose_btn)
+        grp.add(step2_row)
+
+        box.append(grp)
+
+        if hasattr(Adw, "Dialog"):
+            dlg: Any = Adw.Dialog()
+            dlg.set_title(t("davinci_guided_title"))
+            dlg.set_content_width(540)
+            toolbar = Adw.ToolbarView()
+            toolbar.add_top_bar(Adw.HeaderBar())
+            toolbar.set_content(box)
+            dlg.set_child(toolbar)
+            close_fn = dlg.close
+        else:
+            dlg = Adw.Window(
+                transient_for=self,
+                modal=True,
+                title=t("davinci_guided_title"),
+                default_width=540,
+            )
+            dlg.set_content(box)
+            close_fn = dlg.close
+
+        def _on_zip_picked(zip_path: str) -> None:
+            close_fn()
+            name = localize_field(app, "name") or "DaVinci Resolve"
+
+            def _done(task: QueueTask) -> None:
+                self._refresh_installed_async()
+                if task.status == "done":
+                    self._show_toast(t("toast_installed", name=name))
+
+            self.queue_mgr.enqueue(
+                app_id=str(app["id"]),
+                title=f"{t('btn_install')}: {name}",
+                action="install",
+                backend="distrobox",
+                runner=lambda ctx, zp=zip_path: self.distrobox.install_davinci_resolve(app, zp, ctx),
+                on_done=_done,
+            )
+            self._queue_btn.popup()
+
+        def _choose_clicked(_btn: Gtk.Button) -> None:
+            file_dlg = Gtk.FileDialog()
+            file_dlg.set_title(t("davinci_choose_zip"))
+            flt = Gtk.FileFilter()
+            flt.set_name(t("davinci_zip_filter"))
+            flt.add_pattern("*.zip")
+            flt_store = Gio.ListStore.new(Gtk.FileFilter)
+            flt_store.append(flt)
+            file_dlg.set_filters(flt_store)
+
+            def _cb(dialog_obj: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    gfile = dialog_obj.open_finish(res)
+                    if gfile and gfile.get_path():
+                        _on_zip_picked(gfile.get_path())
+                except Exception:
+                    pass
+
+            file_dlg.open(self, None, _cb)
+
+        choose_btn.connect("clicked", _choose_clicked)
+
+        if hasattr(Adw, "Dialog"):
+            dlg.present(self)
+        else:
+            dlg.present()
+
     def install_app(self, app: dict[str, Any]) -> None:
         aid = str(app.get("id", ""))
         name = localize_field(app, "name") or aid
         backend = str(app.get("backend") or "flatpak")
+        meta = app.get("metadata") or {}
+
+        if backend == "distrobox" and meta.get("guided_installer"):
+            self._open_davinci_guided_dialog(app)
+            return
 
         def _runner(ctx: Any) -> dict[str, Any]:
             if backend == "github":
                 return self.github.install_or_update(app, ctx)
+            if backend == "distrobox":
+                return self.distrobox.install_rpm_deb_recipe(app, ctx)
             return self.flatpak.install_app(aid, ctx)
 
         def _done(task: QueueTask) -> None:
@@ -634,6 +800,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         def _runner(ctx: Any) -> dict[str, Any]:
             if backend == "github":
                 return self.github.install_or_update(app, ctx)
+            if backend == "distrobox":
+                return self.distrobox.update_app(app, ctx)
             return self.flatpak.update_app(aid, ctx)
 
         def _done(task: QueueTask) -> None:
@@ -653,7 +821,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
     def update_all_apps(self) -> None:
         fp_updates = [u for u in self._app_updates if u.get("backend") == "flatpak"]
-        gh_updates = [u for u in self._app_updates if u.get("backend") == "github"]
+        other_updates = [u for u in self._app_updates if u.get("backend") != "flatpak"]
 
         if fp_updates:
             self.queue_mgr.enqueue(
@@ -664,7 +832,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 runner=lambda ctx: self.flatpak.update_app(None, ctx),
                 on_done=lambda _t: (self._refresh_installed_async(), self.check_app_updates_async()),
             )
-        for u in gh_updates:
+        for u in other_updates:
             self.update_single_app(u)
 
     def prompt_uninstall_app(self, app: dict[str, Any]) -> None:
@@ -676,6 +844,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             def _runner(ctx: Any) -> dict[str, Any]:
                 if backend == "github":
                     return self.github.uninstall(aid, delete_data=delete_data, task_ctx=ctx)
+                if backend == "distrobox":
+                    return self.distrobox.uninstall(aid, delete_data=delete_data, task_ctx=ctx)
                 return self.flatpak.uninstall_app(aid, delete_data=delete_data, task_ctx=ctx)
 
             def _done(task: QueueTask) -> None:
@@ -703,6 +873,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             ok = self.flatpak.launch_app(aid)
         elif backend == "github":
             ok = self.github.launch_app(app)
+        elif backend == "distrobox":
+            ok = self.distrobox.launch_app(app)
         elif backend == "system":
             exe = str(app.get("exec") or "")
             if exe and os.path.isfile(exe):
@@ -792,9 +964,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
     def _refresh_catalog_action(self) -> None:
         def _worker() -> None:
             self.flatpak.index_local_appstream(force=True)
-            self.flatpak.sync_popular_from_api(limit=24)
+            self.flatpak.sync_popular_from_api(limit=30)
             self._installed_flatpaks = self.flatpak.list_installed()
             self._installed_github = self.github.list_installed()
+            self._installed_distrobox = self.distrobox.list_installed()
             GLib.idle_add(self._refresh_all_views)
             GLib.idle_add(lambda: (self._show_toast(t("toast_cache_refreshed")), False)[1])
 
@@ -805,9 +978,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         set_lang(new_lang)
         self._apply_direction()
         self.set_title(t("app_title"))
-        # Rebuild UI cleanly in new language/direction
+        self._explore_page.stop_carousel_timer()
         self._build_ui()
-        self._queue_drawer = QueueDrawer(self, self.queue_mgr)
         self._refresh_all_views()
 
     def _show_sources_dialog(self) -> None:
@@ -880,6 +1052,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._toast_overlay.add_toast(Adw.Toast.new(text))
 
     def _on_close_request(self, *_args: Any) -> bool:
+        self._closing = True
+        self._explore_page.stop_carousel_timer()
         self.queue_mgr.shutdown()
         self.db.close()
         return False
