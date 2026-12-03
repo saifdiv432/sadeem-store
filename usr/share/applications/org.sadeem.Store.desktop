@@ -1,0 +1,15 @@
+[Desktop Entry]
+Name=Sadeem Store
+Name[ar]=متجر سديم
+GenericName=Software Center
+GenericName[ar]=متجر البرامج
+Comment=Discover, install, and update Flatpak, GitHub, and Sadeem OS apps
+Comment[ar]=استكشف وثبّت وحدّث تطبيقات Flatpak و GitHub ونظام سديم
+Exec=/usr/bin/sadeem-store
+Icon=sadeem-store
+Terminal=false
+Type=Application
+StartupWMClass=org.sadeem.Store
+Categories=Settings;PackageManager;GTK;
+Keywords=store;software;apps;flatpak;flathub;github;updates;sadeem;متجر;تطبيقات;برامج;تحديثات;سديم;
+StartupNotify=true

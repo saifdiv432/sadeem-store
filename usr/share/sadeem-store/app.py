@@ -1,0 +1,910 @@
+# -*- coding: utf-8 -*-
+"""Main GTK4 / Libadwaita application shell for Sadeem Store (org.sadeem.Store)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+from typing import Any, Optional
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+from backends.flatpak_backend import FlatpakBackend
+from backends.github_backend import GitHubBackend
+from backends.queue_manager import QueueManager, QueueTask
+from backends.system_backend import SystemBackend
+from db import StoreDB
+from i18n import get_lang, is_rtl, localize_field, set_lang, t
+from ui.categories_page import CategoriesPage
+from ui.details_page import DetailsPage
+from ui.drivers_page import DriversPage
+from ui.explore_page import ExplorePage
+from ui.installed_page import InstalledPage
+from ui.queue_drawer import QueueDrawer
+from ui.sadeem_apps_page import SadeemAppsPage
+from ui.updates_page import UpdatesPage
+from ui.widgets import ensure_css_loaded, safe_icon_name, show_uninstall_dialog
+
+APP_ID = "org.sadeem.Store"
+SHARE_DIR = os.path.dirname(os.path.realpath(__file__))
+CATALOG_PATH = os.path.join(SHARE_DIR, "catalog.json")
+
+
+def load_catalog(path: str = CATALOG_PATH) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data if isinstance(data, dict) else {}
+
+
+def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str, Any]]:
+    """Load catalog.json entries into SQLite FTS5 cache and return all catalog items."""
+    items: list[dict[str, Any]] = []
+    for key in ("sadeem_apps", "third_party_apps", "flathub_picks"):
+        group = catalog.get(key) or []
+        if isinstance(group, list):
+            for entry in group:
+                if isinstance(entry, dict) and entry.get("id"):
+                    items.append(dict(entry))
+    if items:
+        db.upsert_apps(items)
+    return items
+
+
+class SadeemStoreWindow(Adw.ApplicationWindow):
+    """Main Sadeem Store window with NavigationSplitView, always-open search, and queue drawer."""
+
+    def __init__(self, app: Adw.Application) -> None:
+        super().__init__(application=app, title=t("app_title"))
+        self.set_default_size(1220, 780)
+        self.set_size_request(760, 540)
+
+        ensure_css_loaded()
+        self._apply_direction()
+
+        self.db = StoreDB()
+        self.catalog = load_catalog()
+        self.catalog_items = seed_catalog_into_db(self.db, self.catalog)
+
+        self.flatpak = FlatpakBackend(self.db)
+        self.github = GitHubBackend(self.db)
+        self.system = SystemBackend()
+        self.queue_mgr = QueueManager(ui_dispatch=GLib.idle_add)
+        self.queue_mgr.add_listener(self._on_queue_changed)
+
+        self._installed_flatpaks: dict[str, dict[str, Any]] = {}
+        self._installed_github: dict[str, dict[str, Any]] = {}
+        self._app_updates: list[dict[str, Any]] = []
+        self._sys_status: dict[str, Any] = {}
+        self._source_filter = "all"  # all | flatpak | github | system
+        self._verified_only = False
+        self._active_nav = "explore"
+        self._search_timer_id: Optional[int] = None
+        self._current_detail_app: Optional[dict[str, Any]] = None
+
+        self._toast_overlay = Adw.ToastOverlay()
+        self.set_content(self._toast_overlay)
+
+        self._build_ui()
+        self._queue_drawer = QueueDrawer(self, self.queue_mgr)
+
+        self._setup_shortcuts()
+        self.connect("close-request", self._on_close_request)
+
+        # Populate immediately from SQLite + catalog, then refresh AppStream/installed async
+        self._refresh_all_views()
+        self._bootstrap_async()
+
+    def _apply_direction(self) -> None:
+        direction = Gtk.TextDirection.RTL if is_rtl() else Gtk.TextDirection.LTR
+        Gtk.Widget.set_default_direction(direction)
+
+    def _build_ui(self) -> None:
+        self._split = Adw.NavigationSplitView()
+        self._toast_overlay.set_child(self._split)
+
+        # Sidebar
+        sidebar_toolbar = Adw.ToolbarView()
+        sb_header = Adw.HeaderBar()
+        sb_title = Adw.WindowTitle(title=t("app_title"), subtitle="Sadeem 45")
+        sb_header.set_title_widget(sb_title)
+        sidebar_toolbar.add_top_bar(sb_header)
+
+        self._sidebar_list = Gtk.ListBox()
+        self._sidebar_list.add_css_class("navigation-sidebar")
+        self._sidebar_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+
+        self._nav_rows: dict[str, Gtk.ListBoxRow] = {}
+        nav_items = [
+            ("explore", "nav_explore", ["compass-symbolic", "system-search-symbolic"]),
+            ("sadeem", "nav_sadeem", ["sadeem-logo", "start-here-symbolic"]),
+            ("categories", "nav_categories", ["view-grid-symbolic"]),
+            ("installed", "nav_installed", ["view-list-symbolic"]),
+            ("updates", "nav_updates", ["software-update-available-symbolic"]),
+            ("drivers", "nav_drivers", ["video-display-symbolic"]),
+        ]
+        for nav_id, label_key, icon_cands in nav_items:
+            row = Gtk.ListBoxRow()
+            row._nav_id = nav_id  # type: ignore[attr-defined]
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            box.set_margin_top(10)
+            box.set_margin_bottom(10)
+            box.set_margin_start(10)
+            box.set_margin_end(10)
+            box.append(Gtk.Image.new_from_icon_name(safe_icon_name(icon_cands)))
+            lbl = Gtk.Label(label=t(label_key), xalign=0)
+            lbl.set_hexpand(True)
+            box.append(lbl)
+            row.set_child(box)
+            self._sidebar_list.append(row)
+            self._nav_rows[nav_id] = row
+
+        self._sidebar_list.select_row(self._nav_rows["explore"])
+        self._sidebar_list.connect("row-selected", self._on_nav_selected)
+
+        sb_scroll = Gtk.ScrolledWindow()
+        sb_scroll.set_child(self._sidebar_list)
+        sidebar_toolbar.set_content(sb_scroll)
+
+        sidebar_page = Adw.NavigationPage(title=t("app_title"), child=sidebar_toolbar)
+        self._split.set_sidebar(sidebar_page)
+
+        # Content NavigationView (root browse page + pushed DetailsPage)
+        self._nav_view = Adw.NavigationView()
+        content_page = Adw.NavigationPage(title=t("app_title"), child=self._nav_view)
+        self._split.set_content(content_page)
+
+        browse_toolbar = Adw.ToolbarView()
+        hbar = Adw.HeaderBar()
+        browse_toolbar.add_top_bar(hbar)
+
+        # Always-open wide search bar + filter popover in HeaderBar
+        search_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        search_box.set_hexpand(True)
+
+        self._search_entry = Gtk.SearchEntry()
+        self._search_entry.set_placeholder_text(t("search_placeholder"))
+        self._search_entry.set_hexpand(True)
+        self._search_entry.set_size_request(340, -1)
+        self._search_entry.connect("search-changed", self._on_search_changed)
+        search_box.append(self._search_entry)
+
+        filter_btn = Gtk.MenuButton()
+        filter_btn.set_icon_name(safe_icon_name(["funnel-symbolic", "view-filter-symbolic", "preferences-other-symbolic"]))
+        filter_btn.set_tooltip_text(t("filter_btn_tooltip"))
+        filter_btn.set_popover(self._build_filter_popover())
+        search_box.append(filter_btn)
+
+        hbar.set_title_widget(search_box)
+
+        # Queue button with live active badge
+        self._queue_btn = Gtk.Button()
+        self._queue_btn.set_tooltip_text(t("queue_btn_tooltip"))
+        q_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        q_inner.append(Gtk.Image.new_from_icon_name(safe_icon_name(["folder-download-symbolic"])))
+        self._queue_badge = Gtk.Label(label="0")
+        self._queue_badge.add_css_class("sadeem-queue-badge")
+        self._queue_badge.set_visible(False)
+        q_inner.append(self._queue_badge)
+        self._queue_btn.set_child(q_inner)
+        self._queue_btn.connect("clicked", lambda _b: self._queue_drawer.present())
+        hbar.pack_end(self._queue_btn)
+
+        # Menu (⋮) button
+        menu_btn = Gtk.MenuButton()
+        menu_btn.set_icon_name(safe_icon_name(["open-menu-symbolic"]))
+        menu_model = Gio.Menu()
+        menu_model.append(t("menu_sources"), "win.sources")
+        menu_model.append(t("menu_cleanup"), "win.cleanup-flatpak")
+        menu_model.append(t("menu_refresh"), "win.refresh-catalog")
+        menu_model.append(t("menu_language"), "win.toggle-lang")
+        menu_model.append(t("menu_about"), "win.about")
+        menu_btn.set_menu_model(menu_model)
+        hbar.pack_end(menu_btn)
+
+        self._register_window_actions()
+
+        # Main stack of pages
+        self._page_stack = Gtk.Stack()
+        self._page_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+
+        self._explore_page = ExplorePage(
+            on_open_app=self.open_app_details,
+            on_select_category=self._jump_to_category,
+        )
+        self._sadeem_page = SadeemAppsPage(on_open_app=self.open_app_details)
+        self._categories_page = CategoriesPage(
+            on_open_app=self.open_app_details,
+            on_refresh_requested=self._refresh_categories_page,
+        )
+        self._installed_page = InstalledPage(
+            on_open_app=self.open_app_details,
+            on_launch_app=self.launch_app,
+            on_show_permissions=lambda a: self.open_app_details(a, initial_tab="permissions"),
+            on_uninstall_app=self.prompt_uninstall_app,
+        )
+        self._updates_page = UpdatesPage(
+            on_check_apps=self.check_app_updates_async,
+            on_update_all_apps=self.update_all_apps,
+            on_update_single_app=self.update_single_app,
+            on_check_system=self.check_system_updates_async,
+            on_update_system=self.start_system_update,
+            on_cancel_system=self.cancel_system_update,
+            on_reboot_now=self.prompt_reboot,
+        )
+        self._drivers_page = DriversPage()
+
+        self._page_stack.add_named(self._explore_page, "explore")
+        self._page_stack.add_named(self._sadeem_page, "sadeem")
+        self._page_stack.add_named(self._categories_page, "categories")
+        self._page_stack.add_named(self._installed_page, "installed")
+        self._page_stack.add_named(self._updates_page, "updates")
+        self._page_stack.add_named(self._drivers_page, "drivers")
+
+        browse_toolbar.set_content(self._page_stack)
+        self._browse_nav_page = Adw.NavigationPage(title=t("app_title"), child=browse_toolbar)
+        self._nav_view.push(self._browse_nav_page)
+
+        self._details_page = DetailsPage(
+            on_install=self.install_app,
+            on_update=self.update_single_app,
+            on_uninstall=self.prompt_uninstall_app,
+            on_launch=self.launch_app,
+        )
+
+    def _build_filter_popover(self) -> Gtk.Popover:
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+
+        lbl = Gtk.Label(label=t("filter_source_title"), xalign=0)
+        lbl.add_css_class("heading")
+        box.append(lbl)
+
+        first_chk: Optional[Gtk.CheckButton] = None
+        for src_id, i18n_key in (
+            ("all", "filter_all"),
+            ("flatpak", "filter_flathub"),
+            ("github", "filter_github"),
+            ("system", "filter_sadeem"),
+        ):
+            chk = Gtk.CheckButton(label=t(i18n_key))
+            if first_chk is None:
+                first_chk = chk
+            else:
+                chk.set_group(first_chk)
+            if src_id == self._source_filter:
+                chk.set_active(True)
+            chk.connect("toggled", self._on_source_filter_toggled, src_id)
+            box.append(chk)
+
+        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
+        sep.set_margin_top(4)
+        sep.set_margin_bottom(4)
+        box.append(sep)
+
+        ver_chk = Gtk.CheckButton(label=t("filter_verified_only"))
+        ver_chk.set_active(self._verified_only)
+        ver_chk.connect("toggled", self._on_verified_toggled)
+        box.append(ver_chk)
+
+        pop.set_child(box)
+        return pop
+
+    def _on_source_filter_toggled(self, chk: Gtk.CheckButton, src_id: str) -> None:
+        if chk.get_active():
+            self._source_filter = src_id
+            self._apply_search_or_refresh()
+
+    def _on_verified_toggled(self, chk: Gtk.CheckButton) -> None:
+        self._verified_only = chk.get_active()
+        self._apply_search_or_refresh()
+
+    def _register_window_actions(self) -> None:
+        for name, cb in (
+            ("sources", lambda *_a: self._show_sources_dialog()),
+            ("cleanup-flatpak", lambda *_a: self._cleanup_unused_flatpaks()),
+            ("refresh-catalog", lambda *_a: self._refresh_catalog_action()),
+            ("toggle-lang", lambda *_a: self._toggle_language()),
+            ("about", lambda *_a: self._show_about_dialog()),
+            ("focus-search", lambda *_a: self._focus_search()),
+        ):
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", cb)
+            self.add_action(act)
+
+    def _setup_shortcuts(self) -> None:
+        ctrl = Gtk.ShortcutController()
+        ctrl.set_scope(Gtk.ShortcutScope.MANAGED)
+        trig = Gtk.ShortcutTrigger.parse_string("<Control>k")
+        act = Gtk.CallbackAction.new(lambda *_a: (self._focus_search(), True)[1])
+        ctrl.add_shortcut(Gtk.Shortcut.new(trig, act))
+        self.add_controller(ctrl)
+
+    def _focus_search(self) -> None:
+        if self._nav_view.get_visible_page() != self._browse_nav_page:
+            self._nav_view.pop_to_page(self._browse_nav_page)
+        self._page_stack.set_visible_child_name("explore")
+        self._sidebar_list.select_row(self._nav_rows["explore"])
+        self._search_entry.grab_focus()
+
+    def _on_nav_selected(self, _lb: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]) -> None:
+        if row is None:
+            return
+        nav_id = getattr(row, "_nav_id", "explore")
+        self._active_nav = nav_id
+        if self._nav_view.get_visible_page() != self._browse_nav_page:
+            self._nav_view.pop_to_page(self._browse_nav_page)
+        self._page_stack.set_visible_child_name(nav_id)
+        if nav_id == "updates":
+            self.check_app_updates_async()
+            self.check_system_updates_async()
+        elif nav_id == "installed":
+            self._refresh_installed_async()
+
+    def _jump_to_category(self, category: str) -> None:
+        self._sidebar_list.select_row(self._nav_rows["categories"])
+        self._categories_page.set_category(category)
+
+    def _on_search_changed(self, _entry: Gtk.SearchEntry) -> None:
+        if self._search_timer_id is not None:
+            GLib.source_remove(self._search_timer_id)
+        self._search_timer_id = GLib.timeout_add(180, self._perform_search_timeout)
+
+    def _perform_search_timeout(self) -> bool:
+        self._search_timer_id = None
+        self._apply_search_or_refresh()
+        return False
+
+    def _apply_search_or_refresh(self) -> None:
+        q = (self._search_entry.get_text() or "").strip()
+        if not q:
+            self._refresh_all_views()
+            return
+
+        if self._nav_view.get_visible_page() != self._browse_nav_page:
+            self._nav_view.pop_to_page(self._browse_nav_page)
+        self._page_stack.set_visible_child_name("explore")
+        self._sidebar_list.select_row(self._nav_rows["explore"])
+
+        local_hits = self.db.search_apps(
+            q,
+            backend=self._source_filter,
+            verified_only=self._verified_only,
+            limit=60,
+        )
+        self._explore_page.show_search_results(
+            q,
+            local_hits,
+            self._all_installed_ids(),
+            self._all_update_ids(),
+        )
+
+        # Also query Flathub remote search if searching Flathub/All
+        if self._source_filter in ("all", "flatpak") and len(q) >= 2:
+            def _remote_worker(query_str: str = q) -> None:
+                remote = self.flatpak.search_remote(query_str, limit=20)
+                if not remote:
+                    return
+                merged = self.db.search_apps(
+                    query_str,
+                    backend=self._source_filter,
+                    verified_only=self._verified_only,
+                    limit=60,
+                )
+
+                def _update_ui() -> bool:
+                    if (self._search_entry.get_text() or "").strip() == query_str:
+                        self._explore_page.show_search_results(
+                            query_str,
+                            merged,
+                            self._all_installed_ids(),
+                            self._all_update_ids(),
+                        )
+                    return False
+
+                GLib.idle_add(_update_ui)
+
+            threading.Thread(target=_remote_worker, daemon=True).start()
+
+    def _all_installed_ids(self) -> set[str]:
+        ids = set(self._installed_flatpaks.keys()) | set(self._installed_github.keys())
+        for app in self.catalog_items:
+            if app.get("backend") == "system":
+                ids.add(str(app["id"]))
+            elif app.get("backend") == "github" and self.github.is_installed(app):
+                ids.add(str(app["id"]))
+        return ids
+
+    def _all_update_ids(self) -> set[str]:
+        return {str(u.get("id")) for u in self._app_updates if u.get("id")}
+
+    def _bootstrap_async(self) -> None:
+        def _worker() -> None:
+            self.flatpak.index_local_appstream(force=False)
+            self.flatpak.sync_popular_from_api(limit=24)
+            self._installed_flatpaks = self.flatpak.list_installed()
+            self._installed_github = self.github.list_installed()
+            GLib.idle_add(self._refresh_all_views)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_installed_async(self) -> None:
+        def _worker() -> None:
+            self._installed_flatpaks = self.flatpak.list_installed()
+            self._installed_github = self.github.list_installed()
+            GLib.idle_add(self._refresh_installed_page)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_all_views(self) -> None:
+        inst_ids = self._all_installed_ids()
+        upd_ids = self._all_update_ids()
+
+        q = (self._search_entry.get_text() or "").strip()
+        if not q:
+            feat_id = str(self.catalog.get("featured_id") or "zapfast")
+            featured = self.db.get_app(feat_id)
+            picks = self.db.list_apps(
+                backend=self._source_filter,
+                verified_only=self._verified_only,
+                sadeem_pick_only=True,
+                limit=15,
+            )
+            popular = self.db.list_apps(
+                backend=self._source_filter,
+                verified_only=self._verified_only,
+                popular_only=True,
+                limit=18,
+            )
+            if not popular:
+                popular = self.db.list_apps(
+                    backend="flatpak" if self._source_filter == "all" else self._source_filter,
+                    verified_only=self._verified_only,
+                    limit=18,
+                )
+            self._explore_page.populate_home(
+                featured=featured,
+                picks=picks,
+                popular=popular,
+                installed_ids=inst_ids,
+                update_ids=upd_ids,
+            )
+
+        sadeem_apps = self.db.list_apps(backend="system", limit=40)
+        self._sadeem_page.populate(sadeem_apps)
+        self._refresh_categories_page()
+        self._refresh_installed_page()
+
+        if self._current_detail_app is not None and self._nav_view.get_visible_page() == self._details_page:
+            aid = str(self._current_detail_app.get("id", ""))
+            fresh = self.db.get_app(aid) or self._current_detail_app
+            self._populate_details_state(fresh)
+
+    def _refresh_categories_page(self) -> None:
+        apps = self.db.list_apps(
+            backend=self._source_filter,
+            category=self._categories_page.selected_category,
+            verified_only=self._verified_only,
+            limit=120,
+        )
+        self._categories_page.populate(apps, self._all_installed_ids(), self._all_update_ids())
+
+    def _refresh_installed_page(self) -> None:
+        merged: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        for aid, inst in self._installed_github.items():
+            base = dict(self.db.get_app(aid) or {})
+            base.update(inst)
+            base["scope"] = "user"
+            merged.append(base)
+            seen.add(aid)
+
+        for app in self.catalog_items:
+            aid = str(app.get("id", ""))
+            if app.get("backend") == "github" and aid not in seen and self.github.is_installed(app):
+                copy_app = dict(app)
+                copy_app["scope"] = "system_bundled"
+                merged.append(copy_app)
+                seen.add(aid)
+
+        for aid, inst in self._installed_flatpaks.items():
+            if aid in seen:
+                continue
+            base = dict(self.db.get_app(aid) or {})
+            base.update(inst)
+            merged.append(base)
+            seen.add(aid)
+
+        for app in self.catalog_items:
+            if app.get("backend") == "system" and str(app["id"]) not in seen:
+                merged.append(dict(app))
+                seen.add(str(app["id"]))
+
+        self._installed_page.populate(merged)
+
+    def _populate_details_state(self, app: dict[str, Any], initial_tab: str = "overview") -> None:
+        aid = str(app.get("id", ""))
+        enriched = dict(app)
+        if aid in self._installed_flatpaks:
+            enriched.update(self._installed_flatpaks[aid])
+        elif aid in self._installed_github:
+            enriched.update(self._installed_github[aid])
+        elif app.get("backend") == "github":
+            enriched["scope"] = self.github.get_install_scope(app)
+
+        inst_ids = self._all_installed_ids()
+        upd_ids = self._all_update_ids()
+        self._details_page.show_app(
+            enriched,
+            is_installed=(aid in inst_ids),
+            has_update=(aid in upd_ids),
+            is_busy=self.queue_mgr.has_active_app(aid),
+            initial_tab=initial_tab,
+        )
+
+    def open_app_details(self, app: dict[str, Any], initial_tab: str = "overview") -> None:
+        self._current_detail_app = app
+        self._populate_details_state(app, initial_tab=initial_tab)
+        if self._nav_view.get_visible_page() != self._details_page:
+            self._nav_view.push(self._details_page)
+
+        aid = str(app.get("id", ""))
+        backend = str(app.get("backend") or "flatpak")
+
+        def _enrich_worker() -> None:
+            updated = None
+            if backend == "flatpak":
+                updated = self.flatpak.fetch_app_details(aid)
+            elif backend == "github":
+                rel = self.github.resolve_latest_release(app)
+                if rel and rel.get("version"):
+                    doc = dict(app)
+                    doc["version"] = rel["version"]
+                    if rel.get("size"):
+                        doc["download_size"] = int(rel["size"])
+                    if rel.get("notes"):
+                        doc["releases"] = [
+                            {
+                                "version": rel["version"],
+                                "date": rel.get("published_at", ""),
+                                "notes": rel["notes"],
+                            }
+                        ]
+                    self.db.upsert_apps([doc])
+                    updated = self.db.get_app(aid)
+
+            if updated:
+                def _apply() -> bool:
+                    if (
+                        self._current_detail_app
+                        and str(self._current_detail_app.get("id")) == aid
+                        and self._nav_view.get_visible_page() == self._details_page
+                    ):
+                        self._current_detail_app = updated
+                        self._populate_details_state(updated, initial_tab=initial_tab)
+                    return False
+
+                GLib.idle_add(_apply)
+
+        if backend in ("flatpak", "github"):
+            threading.Thread(target=_enrich_worker, daemon=True).start()
+
+    def install_app(self, app: dict[str, Any]) -> None:
+        aid = str(app.get("id", ""))
+        name = localize_field(app, "name") or aid
+        backend = str(app.get("backend") or "flatpak")
+
+        def _runner(ctx: Any) -> dict[str, Any]:
+            if backend == "github":
+                return self.github.install_or_update(app, ctx)
+            return self.flatpak.install_app(aid, ctx)
+
+        def _done(task: QueueTask) -> None:
+            self._refresh_installed_async()
+            if task.status == "done":
+                self._show_toast(t("toast_installed", name=name))
+
+        self.queue_mgr.enqueue(
+            app_id=aid,
+            title=f"{t('btn_install')}: {name}",
+            action="install",
+            backend=backend,
+            runner=_runner,
+            on_done=_done,
+        )
+        self._refresh_all_views()
+
+    def update_single_app(self, app_or_upd: dict[str, Any]) -> None:
+        aid = str(app_or_upd.get("id", ""))
+        app = self.db.get_app(aid) or app_or_upd
+        name = localize_field(app, "name") or aid
+        backend = str(app.get("backend") or "flatpak")
+
+        def _runner(ctx: Any) -> dict[str, Any]:
+            if backend == "github":
+                return self.github.install_or_update(app, ctx)
+            return self.flatpak.update_app(aid, ctx)
+
+        def _done(task: QueueTask) -> None:
+            self._refresh_installed_async()
+            self.check_app_updates_async()
+            if task.status == "done":
+                self._show_toast(t("toast_updated", name=name))
+
+        self.queue_mgr.enqueue(
+            app_id=aid,
+            title=f"{t('btn_update')}: {name}",
+            action="update",
+            backend=backend,
+            runner=_runner,
+            on_done=_done,
+        )
+
+    def update_all_apps(self) -> None:
+        fp_updates = [u for u in self._app_updates if u.get("backend") == "flatpak"]
+        gh_updates = [u for u in self._app_updates if u.get("backend") == "github"]
+
+        if fp_updates:
+            self.queue_mgr.enqueue(
+                app_id="flatpak-all",
+                title=t("updates_apps_title"),
+                action="update",
+                backend="flatpak",
+                runner=lambda ctx: self.flatpak.update_app(None, ctx),
+                on_done=lambda _t: (self._refresh_installed_async(), self.check_app_updates_async()),
+            )
+        for u in gh_updates:
+            self.update_single_app(u)
+
+    def prompt_uninstall_app(self, app: dict[str, Any]) -> None:
+        def _on_confirm(delete_data: bool) -> None:
+            aid = str(app.get("id", ""))
+            name = localize_field(app, "name") or aid
+            backend = str(app.get("backend") or "flatpak")
+
+            def _runner(ctx: Any) -> dict[str, Any]:
+                if backend == "github":
+                    return self.github.uninstall(aid, delete_data=delete_data, task_ctx=ctx)
+                return self.flatpak.uninstall_app(aid, delete_data=delete_data, task_ctx=ctx)
+
+            def _done(task: QueueTask) -> None:
+                self._refresh_installed_async()
+                if task.status == "done":
+                    self._show_toast(t("toast_uninstalled", name=name))
+
+            self.queue_mgr.enqueue(
+                app_id=aid,
+                title=f"{t('btn_uninstall')}: {name}",
+                action="uninstall",
+                backend=backend,
+                runner=_runner,
+                on_done=_done,
+            )
+
+        show_uninstall_dialog(self, app, _on_confirm)
+
+    def launch_app(self, app: dict[str, Any]) -> None:
+        aid = str(app.get("id", ""))
+        name = localize_field(app, "name") or aid
+        backend = str(app.get("backend") or "flatpak")
+        ok = False
+        if backend == "flatpak":
+            ok = self.flatpak.launch_app(aid)
+        elif backend == "github":
+            ok = self.github.launch_app(app)
+        elif backend == "system":
+            exe = str(app.get("exec") or "")
+            if exe and os.path.isfile(exe):
+                try:
+                    subprocess.Popen(
+                        [exe],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    ok = True
+                except Exception:
+                    ok = False
+        if not ok:
+            self._show_toast(t("toast_launch_failed", name=name))
+
+    def check_app_updates_async(self) -> None:
+        def _worker() -> None:
+            fp_upds = self.flatpak.list_updates()
+            gh_upds = self.github.check_updates(self.catalog_items)
+            self._app_updates = fp_upds + gh_upds
+            GLib.idle_add(lambda: (self._updates_page.set_app_updates(self._app_updates), False)[1])
+            GLib.idle_add(self._refresh_all_views)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def check_system_updates_async(self) -> None:
+        def _worker() -> None:
+            self._sys_status = self.system.check_updates()
+            active = self.queue_mgr.has_active_app("sadeem-os-image")
+            GLib.idle_add(
+                lambda: (self._updates_page.set_system_status(self._sys_status, active), False)[1]
+            )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def start_system_update(self) -> None:
+        def _done(task: QueueTask) -> None:
+            self.check_system_updates_async()
+            if task.status == "done" and task.reboot_required:
+                self.prompt_reboot()
+
+        self.queue_mgr.enqueue(
+            app_id="sadeem-os-image",
+            title=t("updates_sys_title"),
+            action="sys_update",
+            backend="system",
+            runner=self.system.run_system_upgrade,
+            on_done=_done,
+        )
+        self.check_system_updates_async()
+
+    def cancel_system_update(self) -> None:
+        for task in self.queue_mgr.list_tasks():
+            if task.app_id == "sadeem-os-image" and task.status in ("queued", "running", "retrying"):
+                self.queue_mgr.cancel_task(task.task_id)
+        threading.Thread(target=self.system.cancel_upgrade, daemon=True).start()
+
+    def prompt_reboot(self) -> None:
+        heading = t("updates_reboot_title")
+        body = t("updates_reboot_body")
+        if hasattr(Adw, "AlertDialog"):
+            dlg = Adw.AlertDialog.new(heading, body)
+            dlg.add_response("cancel", t("btn_cancel"))
+            dlg.add_response("reboot", t("updates_reboot_btn"))
+            dlg.set_response_appearance("reboot", Adw.ResponseAppearance.SUGGESTED)
+            dlg.connect("response", lambda _d, r: self.system.trigger_reboot() if r == "reboot" else None)
+            dlg.present(self)
+        else:
+            dlg = Adw.MessageDialog(transient_for=self, modal=True, heading=heading, body=body)
+            dlg.add_response("cancel", t("btn_cancel"))
+            dlg.add_response("reboot", t("updates_reboot_btn"))
+            dlg.connect("response", lambda _d, r: self.system.trigger_reboot() if r == "reboot" else None)
+            dlg.present()
+
+    def _cleanup_unused_flatpaks(self) -> None:
+        self._show_toast(t("toast_cleanup_started"))
+        self.queue_mgr.enqueue(
+            app_id="flatpak-unused",
+            title=t("menu_cleanup"),
+            action="cleanup",
+            backend="flatpak",
+            runner=self.flatpak.cleanup_unused,
+        )
+
+    def _refresh_catalog_action(self) -> None:
+        def _worker() -> None:
+            self.flatpak.index_local_appstream(force=True)
+            self.flatpak.sync_popular_from_api(limit=24)
+            self._installed_flatpaks = self.flatpak.list_installed()
+            self._installed_github = self.github.list_installed()
+            GLib.idle_add(self._refresh_all_views)
+            GLib.idle_add(lambda: (self._show_toast(t("toast_cache_refreshed")), False)[1])
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _toggle_language(self) -> None:
+        new_lang = "en" if get_lang() == "ar" else "ar"
+        set_lang(new_lang)
+        self._apply_direction()
+        self.set_title(t("app_title"))
+        # Rebuild UI cleanly in new language/direction
+        self._build_ui()
+        self._queue_drawer = QueueDrawer(self, self.queue_mgr)
+        self._refresh_all_views()
+
+    def _show_sources_dialog(self) -> None:
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        page = Adw.PreferencesPage()
+        grp = Adw.PreferencesGroup(title=t("sources_dialog_title"))
+        for title_k, desc_k, icon_name in (
+            ("sources_flathub_title", "sources_flathub_desc", "network-server-symbolic"),
+            ("sources_github_title", "sources_github_desc", "applications-internet-symbolic"),
+            ("sources_system_title", "sources_system_desc", "emblem-system-symbolic"),
+        ):
+            r = Adw.ActionRow(title=t(title_k), subtitle=t(desc_k))
+            r.set_use_markup(False)
+            r.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name([icon_name])))
+            r.add_suffix(Gtk.Image.new_from_icon_name(safe_icon_name(["emblem-ok-symbolic"])))
+            grp.add(r)
+        page.add(grp)
+        toolbar.set_content(page)
+
+        if hasattr(Adw, "Dialog"):
+            dlg = Adw.Dialog()
+            dlg.set_title(t("sources_dialog_title"))
+            dlg.set_content_width(480)
+            dlg.set_content_height(360)
+            dlg.set_child(toolbar)
+            dlg.present(self)
+        else:
+            win = Adw.Window(
+                transient_for=self,
+                modal=True,
+                title=t("sources_dialog_title"),
+                default_width=480,
+                default_height=360,
+            )
+            win.set_content(toolbar)
+            win.present()
+
+    def _show_about_dialog(self) -> None:
+        if hasattr(Adw, "AboutDialog"):
+            dlg = Adw.AboutDialog(
+                application_name=t("app_title"),
+                application_icon="sadeem-store",
+                version="1.0.0",
+                developer_name="Sadeem OS",
+                license_type=Gtk.License.GPL_3_0,
+                comments=t("about_comments"),
+                website="https://github.com/saifdiv432/sadeem-store",
+            )
+            dlg.present(self)
+        else:
+            win = Adw.AboutWindow(
+                transient_for=self,
+                application_name=t("app_title"),
+                application_icon="sadeem-store",
+                version="1.0.0",
+                developer_name="Sadeem OS",
+                license_type=Gtk.License.GPL_3_0,
+                comments=t("about_comments"),
+                website="https://github.com/saifdiv432/sadeem-store",
+            )
+            win.present()
+
+    def _on_queue_changed(self, _task: Optional[QueueTask]) -> None:
+        count = self.queue_mgr.active_count()
+        self._queue_badge.set_text(str(count))
+        self._queue_badge.set_visible(count > 0)
+
+    def _show_toast(self, text: str) -> None:
+        self._toast_overlay.add_toast(Adw.Toast.new(text))
+
+    def _on_close_request(self, *_args: Any) -> bool:
+        self.queue_mgr.shutdown()
+        self.db.close()
+        return False
+
+
+class SadeemStoreApp(Adw.Application):
+    """Adw.Application entry class."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.FLAGS_NONE,
+        )
+
+    def do_activate(self) -> None:
+        win = self.props.active_window
+        if not win:
+            win = SadeemStoreWindow(self)
+        win.present()
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    app = SadeemStoreApp()
+    return app.run(argv or sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

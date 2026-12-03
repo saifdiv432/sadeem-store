@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Comprehensive unit tests for sadeem-store (headless-safe)."""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import http.server
+import io
+import json
+import os
+import py_compile
+import socketserver
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import unittest
+import zipfile
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SHARE_DIR = os.path.join(REPO_ROOT, "usr", "share", "sadeem-store")
+if SHARE_DIR not in sys.path:
+    sys.path.insert(0, SHARE_DIR)
+
+from app import load_catalog, seed_catalog_into_db
+from backends.flatpak_backend import (
+    parse_flatpak_permissions,
+    parse_flatpak_progress_line,
+    parse_size_to_bytes,
+)
+from backends.github_backend import GitHubBackend
+from backends.queue_manager import QueueManager, QueueTask, TaskContext
+from backends.system_backend import SystemBackend
+from db import StoreDB
+from i18n import TRANSLATIONS, set_lang, t
+from utils import (
+    ArchiveSecurityError,
+    DownloadIntegrityError,
+    atomic_write_text,
+    download_file_verified,
+    is_transient_network_error,
+    run_command_with_network_retry,
+    safe_extract_tar,
+    safe_extract_zip,
+)
+
+
+class _DummyTaskContext:
+    def __init__(self) -> None:
+        self.cancel_event = threading.Event()
+        self.logs: list[str] = []
+        self.progress: float = 0.0
+        self.status: str = "running"
+
+    def is_cancelled(self) -> bool:
+        return self.cancel_event.is_set()
+
+    def set_status(self, status: str, message: str = "") -> None:
+        self.status = status
+
+    def set_progress(self, fraction=None, **_kwargs) -> None:
+        if fraction is not None:
+            self.progress = float(fraction)
+
+    def log(self, line: str) -> None:
+        self.logs.append(line)
+
+
+class TestCatalogAndI18n(unittest.TestCase):
+    def test_catalog_contains_sadeem_and_external_apps(self):
+        cat = load_catalog()
+        sadeem_ids = {a["id"] for a in cat["sadeem_apps"]}
+        expected_sadeem = {
+            "sadeem-bar",
+            "sadeem-menu",
+            "sadeem-system",
+            "sadeem-capture",
+            "sadeem-ai-manager",
+            "sadeem-gallery",
+            "sadeem-video",
+            "sadeem-video-editor",
+            "rumman",
+        }
+        self.assertTrue(expected_sadeem.issubset(sadeem_ids))
+        for app in cat["sadeem_apps"]:
+            self.assertEqual(app["backend"], "system")
+            self.assertTrue(app["repo_url"].startswith("https://github.com/saifdiv432/"))
+
+        ext_by_id = {a["id"]: a for a in cat["third_party_apps"]}
+        self.assertIn("misterDM", ext_by_id)
+        self.assertIn("zapfast", ext_by_id)
+        self.assertEqual(ext_by_id["misterDM"]["repo"], "anefzaoui/misterdownloadmanager")
+        self.assertEqual(ext_by_id["zapfast"]["repo"], "crmne/zapfast")
+        self.assertEqual(ext_by_id["misterDM"]["backend"], "github")
+        self.assertEqual(ext_by_id["zapfast"]["backend"], "github")
+
+    def test_i18n_ar_en_parity(self):
+        en_keys = set(TRANSLATIONS["en"].keys())
+        ar_keys = set(TRANSLATIONS["ar"].keys())
+        self.assertEqual(en_keys, ar_keys)
+        for lang in ("en", "ar"):
+            for k, v in TRANSLATIONS[lang].items():
+                self.assertTrue(isinstance(v, str) and bool(v.strip()), f"{lang}.{k} empty")
+        set_lang("ar")
+        self.assertEqual(t("app_title"), "متجر سديم")
+        set_lang("en")
+        self.assertEqual(t("app_title"), "Sadeem Store")
+
+
+class TestSQLiteFTS5(unittest.TestCase):
+    def test_fts5_search_and_etag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "store.db"))
+            try:
+                cat = load_catalog()
+                seed_catalog_into_db(db, cat)
+                self.assertGreaterEqual(db.count_apps(), 20)
+
+                res_en = db.search_apps("WhatsApp")
+                self.assertTrue(any(r["id"] == "zapfast" for r in res_en))
+
+                res_ar = db.search_apps("واتساب")
+                self.assertTrue(any(r["id"] == "zapfast" for r in res_ar))
+
+                res_mdm = db.search_apps("Mister", backend="github", verified_only=True)
+                self.assertTrue(any(r["id"] == "misterDM" for r in res_mdm))
+
+                res_rumman = db.search_apps("رمان") if db.search_apps("رمان") else db.search_apps("Rumman")
+                self.assertTrue(any(r["id"] == "rumman" for r in res_rumman))
+
+                db.set_etag("gh:test", '"abc123"', {"tag_name": "v1.0.0"})
+                etag, payload, ts = db.get_etag("gh:test")
+                self.assertEqual(etag, '"abc123"')
+                self.assertEqual(payload["tag_name"], "v1.0.0")
+                self.assertGreater(ts, 0)
+            finally:
+                db.close()
+
+
+class TestArchiveSecurityAndGitHubBackend(unittest.TestCase):
+    def test_tar_slip_and_zip_slip_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = os.path.join(tmp, "outside.txt")
+            tar_path = os.path.join(tmp, "evil.tar.gz")
+            with tarfile.open(tar_path, "w:gz") as tf:
+                info = tarfile.TarInfo("../../outside.txt")
+                data = b"pwned"
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+
+            dest = os.path.join(tmp, "extract_tar")
+            with self.assertRaises(ArchiveSecurityError):
+                safe_extract_tar(tar_path, dest)
+            self.assertFalse(os.path.exists(outside))
+
+            # Tar symlink escape
+            sym_tar = os.path.join(tmp, "sym_evil.tar.gz")
+            with tarfile.open(sym_tar, "w:gz") as tf:
+                info = tarfile.TarInfo("escape_link")
+                info.type = tarfile.SYMTYPE
+                info.linkname = "../../outside_target"
+                tf.addfile(info)
+            with self.assertRaises(ArchiveSecurityError):
+                safe_extract_tar(sym_tar, dest)
+
+            # Zip Slip
+            zip_path = os.path.join(tmp, "evil.zip")
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("../zip_escape.txt", "pwned")
+            with self.assertRaises(ArchiveSecurityError):
+                safe_extract_zip(zip_path, os.path.join(tmp, "extract_zip"))
+
+    def test_download_rejects_truncated_and_bad_sha256(self):
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/truncated":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100")
+                    self.end_headers()
+                    self.wfile.write(b"12345")
+                elif self.path == "/good":
+                    payload = b"hello-sadeem-store"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _Handler) as httpd:
+            port = httpd.server_address[1]
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(DownloadIntegrityError):
+                        download_file_verified(
+                            f"http://127.0.0.1:{port}/truncated",
+                            os.path.join(tmp, "trunc.bin"),
+                            max_retries=0,
+                        )
+
+                    with self.assertRaises(DownloadIntegrityError):
+                        download_file_verified(
+                            f"http://127.0.0.1:{port}/good",
+                            os.path.join(tmp, "badsha.bin"),
+                            expected_sha256="0" * 64,
+                            max_retries=0,
+                        )
+
+                    good_sha = hashlib.sha256(b"hello-sadeem-store").hexdigest()
+                    res = download_file_verified(
+                        f"http://127.0.0.1:{port}/good",
+                        os.path.join(tmp, "ok.bin"),
+                        expected_sha256=good_sha,
+                        max_retries=0,
+                    )
+                    self.assertEqual(res["sha256"], good_sha)
+            finally:
+                httpd.shutdown()
+
+    def test_github_backend_install_desktop_and_uninstall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Build a clean tar.gz package containing a binary
+            serve_dir = os.path.join(tmp, "serve")
+            os.makedirs(serve_dir)
+            archive_path = os.path.join(serve_dir, "zapfast-v0.21.3-x86_64-unknown-linux-gnu.tar.gz")
+            with tarfile.open(archive_path, "w:gz") as tf:
+                bin_bytes = b"#!/bin/sh\necho zapfast\n"
+                ti = tarfile.TarInfo("zapfast-0.21.3/zapfast")
+                ti.size = len(bin_bytes)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(bin_bytes))
+
+            with open(archive_path, "rb") as rf:
+                archive_sha = hashlib.sha256(rf.read()).hexdigest()
+            archive_size = os.path.getsize(archive_path)
+
+            handler = functools.partial(
+                http.server.SimpleHTTPRequestHandler, directory=serve_dir
+            )
+            handler.log_message = lambda *_a: None  # type: ignore[attr-defined]
+            with socketserver.TCPServer(("127.0.0.1", 0), handler) as httpd:
+                port = httpd.server_address[1]
+                threading.Thread(target=httpd.serve_forever, daemon=True).start()
+                try:
+                    db = StoreDB(os.path.join(tmp, "store.db"))
+                    gh = GitHubBackend(
+                        db,
+                        base_dir=os.path.join(tmp, "sadeem-store"),
+                        desktop_dir=os.path.join(tmp, "applications"),
+                        icons_dir=os.path.join(tmp, "icons"),
+                    )
+                    cat = load_catalog()
+                    zap = next(a for a in cat["third_party_apps"] if a["id"] == "zapfast")
+                    ctx = _DummyTaskContext()
+                    res = gh.install_or_update(
+                        zap,
+                        ctx,
+                        override_release={
+                            "version": "0.21.3",
+                            "url": f"http://127.0.0.1:{port}/{os.path.basename(archive_path)}",
+                            "asset_name": os.path.basename(archive_path),
+                            "size": archive_size,
+                            "sha256": archive_sha,
+                        },
+                    )
+                    self.assertTrue(res["ok"])
+                    installed = gh.list_installed()
+                    self.assertIn("zapfast", installed)
+                    desktop_file = installed["zapfast"]["desktop_file"]
+                    self.assertTrue(os.path.isfile(desktop_file))
+                    self.assertTrue(os.access(installed["zapfast"]["exec_path"], os.X_OK))
+
+                    gh.uninstall("zapfast", delete_data=False, task_ctx=ctx)
+                    self.assertEqual(gh.list_installed(), {})
+                    self.assertFalse(os.path.exists(desktop_file))
+                    db.close()
+                finally:
+                    httpd.shutdown()
+
+
+class TestFlatpakBackendParsing(unittest.TestCase):
+    def test_progress_and_size_parsing(self):
+        frac, spd = parse_flatpak_progress_line("Receiving objects: 42% (12/28) 4.5 MB/s")
+        self.assertAlmostEqual(frac, 0.42)
+        self.assertAlmostEqual(spd, 4.5)
+
+        frac2, spd2 = parse_flatpak_progress_line("Downloading 75% 512 kB/s")
+        self.assertAlmostEqual(frac2, 0.75)
+        self.assertAlmostEqual(spd2, 0.5)
+
+        self.assertGreater(parse_size_to_bytes("145.2 MB"), 140_000_000)
+
+    def test_permissions_parsing(self):
+        strict_level, strict_perms = parse_flatpak_permissions(
+            "[Context]\nshared=network;\nsockets=wayland;\ndevices=dri;\n"
+        )
+        self.assertEqual(strict_level, "strict")
+        keys = {p["key"] for p in strict_perms}
+        self.assertIn("perm_network", keys)
+        self.assertIn("perm_wayland", keys)
+        self.assertIn("perm_gpu", keys)
+
+        broad_level, broad_perms = parse_flatpak_permissions(
+            "[Context]\nfilesystems=host;home;\nsockets=x11;\n"
+        )
+        self.assertEqual(broad_level, "partial")
+        bkeys = {p["key"] for p in broad_perms}
+        self.assertIn("perm_host", bkeys)
+        self.assertIn("perm_home", bkeys)
+        self.assertIn("perm_x11", bkeys)
+
+
+class TestSystemBackendAndRetry(unittest.TestCase):
+    def test_pending_reboot_and_conflict_guard(self):
+        staged_json = json.dumps(
+            {
+                "transaction": None,
+                "deployments": [
+                    {"booted": False, "staged": True, "version": "45.2"},
+                    {"booted": True, "staged": False, "version": "45.1"},
+                ],
+            }
+        )
+
+        def _staged_runner(argv, _timeout):
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=staged_json, stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb = SystemBackend(cmd_runner=_staged_runner)
+        self.assertTrue(sb.has_pending_reboot())
+        self.assertEqual(sb.check_conflict_guard(), "pending_reboot")
+
+        busy_json = json.dumps({"transaction": "upgrade", "deployments": [{"booted": True}]})
+
+        def _busy_runner(argv, _timeout):
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=busy_json, stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb_busy = SystemBackend(cmd_runner=_busy_runner)
+        self.assertTrue(sb_busy.is_rpm_ostree_busy())
+        self.assertEqual(sb_busy.check_conflict_guard(), "busy")
+        with self.assertRaises(RuntimeError):
+            sb_busy.run_system_upgrade(_DummyTaskContext())
+
+        seen_cmds: list[list[str]] = []
+
+        def _clean_runner(argv, _timeout):
+            seen_cmds.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb_clean = SystemBackend(cmd_runner=_clean_runner)
+        self.assertTrue(sb_clean.cancel_upgrade())
+        self.assertTrue(sb_clean.cleanup_cache())
+        self.assertEqual(seen_cmds[0], ["rpm-ostree", "cancel"])
+        self.assertEqual(seen_cmds[1], ["rpm-ostree", "cleanup", "-m"])
+        for cmd in seen_cmds:
+            self.assertNotIn("pkexec", cmd)
+
+    def test_network_retry_and_atomic_write(self):
+        self.assertTrue(is_transient_network_error("error: GetBlob TLS handshake timeout"))
+        self.assertFalse(is_transient_network_error("error: package conflict"))
+
+        attempts = {"n": 0}
+
+        def _flaky(_attempt):
+            attempts["n"] += 1
+            if attempts["n"] < 2:
+                return 1, "Connection timed out"
+            return 0, "ok"
+
+        rc, out = run_command_with_network_retry(
+            _flaky,
+            lambda: False,
+            wait_fn=lambda _d: True,
+            backoff_schedule=(0.0, 0.0),
+        )
+        self.assertEqual((rc, out), (0, "ok"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "atomic.txt")
+            atomic_write_text(p, "sadeem-atomic")
+            with open(p, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "sadeem-atomic")
+
+
+class TestQueueAndPackaging(unittest.TestCase):
+    def test_queue_executes_task(self):
+        qm = QueueManager()
+        done_evt = threading.Event()
+        res_holder = {}
+
+        def _done(t_obj: QueueTask) -> None:
+            res_holder["status"] = t_obj.status
+            done_evt.set()
+
+        qm.enqueue(
+            app_id="test.app",
+            title="Test Task",
+            action="install",
+            backend="flatpak",
+            runner=lambda ctx: (ctx.set_progress(0.5), {"ok": True})[1],
+            on_done=_done,
+        )
+        self.assertTrue(done_evt.wait(timeout=5.0))
+        self.assertEqual(res_holder.get("status"), "done")
+        qm.shutdown()
+
+    def test_py_compile_all_sources(self):
+        targets = [os.path.join(REPO_ROOT, "usr", "bin", "sadeem-store")]
+        for root, _dirs, files in os.walk(SHARE_DIR):
+            for fn in files:
+                if fn.endswith(".py"):
+                    targets.append(os.path.join(root, fn))
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, path in enumerate(targets):
+                py_compile.compile(
+                    path,
+                    cfile=os.path.join(tmp, f"mod_{idx}.pyc"),
+                    doraise=True,
+                )
+
+    def test_gtk_widgets_when_display_available(self):
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Gdk, Gtk
+
+        if not (Gtk.init_check() and Gdk.Display.get_default() is not None):
+            self.skipTest("No graphical display available in headless test environment")
+
+        from ui.widgets import build_app_card
+        card = build_app_card({"id": "zapfast", "name": "ZapFast", "backend": "github", "verified": True})
+        self.assertIsNotNone(card)
+
+
+if __name__ == "__main__":
+    unittest.main()

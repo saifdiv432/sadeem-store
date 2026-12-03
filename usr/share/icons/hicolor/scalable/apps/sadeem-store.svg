@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="storeBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7a1c33"/>
+      <stop offset="100%" stop-color="#115e59"/>
+    </linearGradient>
+    <linearGradient id="bagGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="100%" stop-color="#e2e8f0" stop-opacity="0.92"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="108" height="108" rx="28" fill="url(#storeBg)" stroke="#cbd5e1" stroke-width="2.5"/>
+  <!-- Bag Handle -->
+  <path d="M46 46 C46 31, 82 31, 82 46" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round"/>
+  <!-- Shopping Bag Body -->
+  <rect x="30" y="46" width="68" height="54" rx="14" fill="url(#bagGrad)"/>
+  <!-- Sadeem Diamond / Download Spark -->
+  <path d="M64 58 L76 72 L64 86 L52 72 Z" fill="#7a1c33"/>
+  <circle cx="64" cy="72" r="4.5" fill="#115e59"/>
+</svg>
