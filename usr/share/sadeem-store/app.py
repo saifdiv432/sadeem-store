@@ -32,7 +32,13 @@ from ui.installed_page import InstalledPage
 from ui.queue_drawer import QueuePopover
 from ui.sadeem_apps_page import SadeemAppsPage
 from ui.updates_page import UpdatesPage
-from ui.widgets import ensure_css_loaded, safe_icon_name, show_uninstall_dialog
+from ui.widgets import (
+    ICON_CACHE_DIR,
+    ensure_css_loaded,
+    fetch_image_async,
+    safe_icon_name,
+    show_uninstall_dialog,
+)
 
 APP_ID = "org.sadeem.Store"
 SHARE_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -63,8 +69,9 @@ def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str,
                     "embedded_icon",
                     "fallback_icon",
                     "exec",
+                    "icon_url",
                 ):
-                    if extra_k in item:
+                    if extra_k in item and item[extra_k] not in (None, ""):
                         meta[extra_k] = item[extra_k]
                 item["metadata"] = meta
 
@@ -79,6 +86,24 @@ def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str,
     if items:
         db.upsert_apps(items)
     return items
+
+
+def _merge_installed_app(base: dict[str, Any], inst: dict[str, Any]) -> dict[str, Any]:
+    """Merge installed backend metadata onto a catalog record without blanking icons."""
+    merged = dict(base)
+    base_meta = dict(base.get("metadata") or {}) if isinstance(base.get("metadata"), dict) else {}
+    for k, v in inst.items():
+        if k in ("icon_url", "embedded_icon", "fallback_icon", "icon") and not v and merged.get(k):
+            continue
+        if k == "metadata" and isinstance(v, dict):
+            combined_meta = dict(base_meta)
+            combined_meta.update({mk: mv for mk, mv in v.items() if mv not in (None, "")})
+            merged["metadata"] = combined_meta
+            continue
+        merged[k] = v
+    if "metadata" not in merged and base_meta:
+        merged["metadata"] = base_meta
+    return merged
 
 
 def _setup_icon_theme() -> None:
@@ -493,6 +518,13 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             try:
                 if self._closing:
                     return
+                for item in self.catalog_items:
+                    if item.get("backend") != "flatpak" and item.get("icon_url"):
+                        fetch_image_async(
+                            str(item["icon_url"]),
+                            lambda _p: None,
+                            cache_dir=ICON_CACHE_DIR,
+                        )
                 n_idx = self.flatpak.index_local_appstream(force=False)
                 if n_idx == 0 and self.flatpak.db.count_apps() <= 35:
                     self.flatpak.bootstrap_appstream_if_missing(
@@ -594,8 +626,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         seen: set[str] = set()
 
         for aid, inst in self._installed_github.items():
-            base = dict(self.db.get_app(aid) or {})
-            base.update(inst)
+            base = _merge_installed_app(self.db.get_app(aid) or {}, inst)
             base["scope"] = "user"
             merged.append(base)
             seen.add(aid)
@@ -603,8 +634,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         for aid, inst in self._installed_distrobox.items():
             if aid in seen:
                 continue
-            base = dict(self.db.get_app(aid) or {})
-            base.update(inst)
+            base = _merge_installed_app(self.db.get_app(aid) or {}, inst)
             base["scope"] = "container"
             merged.append(base)
             seen.add(aid)
@@ -620,8 +650,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         for aid, inst in self._installed_flatpaks.items():
             if aid in seen:
                 continue
-            base = dict(self.db.get_app(aid) or {})
-            base.update(inst)
+            base = _merge_installed_app(self.db.get_app(aid) or {}, inst)
             merged.append(base)
             seen.add(aid)
 
@@ -636,11 +665,11 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         aid = str(app.get("id", ""))
         enriched = dict(app)
         if aid in self._installed_flatpaks:
-            enriched.update(self._installed_flatpaks[aid])
+            enriched = _merge_installed_app(enriched, self._installed_flatpaks[aid])
         elif aid in self._installed_github:
-            enriched.update(self._installed_github[aid])
+            enriched = _merge_installed_app(enriched, self._installed_github[aid])
         elif aid in self._installed_distrobox:
-            enriched.update(self._installed_distrobox[aid])
+            enriched = _merge_installed_app(enriched, self._installed_distrobox[aid])
         elif app.get("backend") == "github":
             enriched["scope"] = self.github.get_install_scope(app)
 

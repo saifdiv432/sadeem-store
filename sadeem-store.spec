@@ -1,5 +1,5 @@
 Name:           sadeem-store
-Version:        %{?pkg_version}%{!?pkg_version:1.0.0}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.1}
 Release:        1
 Summary:        Sadeem Store — Modern Software Center for Sadeem OS (GTK4 + Libadwaita)
 License:        GPL-3.0-or-later
@@ -37,7 +37,11 @@ install -D -m 0755 usr/bin/sadeem-store %{buildroot}%{_bindir}/sadeem-store
 install -d -m 0755 %{buildroot}%{_datadir}/sadeem-store
 cp -a usr/share/sadeem-store/* %{buildroot}%{_datadir}/sadeem-store/
 install -d -m 0755 %{buildroot}%{_datadir}/sadeem-store/icons
-install -m 0644 usr/share/sadeem-store/icons/*.svg %{buildroot}%{_datadir}/sadeem-store/icons/
+for iconf in usr/share/sadeem-store/icons/*.svg usr/share/sadeem-store/icons/*.png; do
+  if [ -f "${iconf}" ]; then
+    install -m 0644 "${iconf}" %{buildroot}%{_datadir}/sadeem-store/icons/
+  fi
+done
 install -D -m 0644 usr/share/applications/org.sadeem.Store.desktop %{buildroot}%{_datadir}/applications/org.sadeem.Store.desktop
 install -D -m 0644 usr/share/icons/hicolor/scalable/apps/org.sadeem.Store.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.sadeem.Store.svg
 ln -sfn org.sadeem.Store.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/sadeem-store.svg
@@ -57,5 +61,10 @@ gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 %{_datadir}/icons/hicolor/scalable/apps/sadeem-store.svg
 
 %changelog
+* Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.1-1
+- Prioritize downloaded/cached icon_url artwork over local fallbacks and support Gtk.Image/Gtk.Picture updates
+- Replace approximate third-party icons with official icons and HTTP 200 icon_url links for ZapFast, MisterDM, DaVinci Resolve, VSCode, and Google Chrome
+- Install both .svg and .png icons in usr/share/sadeem-store/icons/
+
 * Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.0-1
 - Initial standalone v1.0.0 release of Sadeem Store (sadeem-store)

@@ -121,13 +121,31 @@ class TestCatalogAndI18n(unittest.TestCase):
     def test_embedded_and_appstream_icons_for_catalog(self):
         cat = load_catalog()
         icons_dir = os.path.join(SHARE_DIR, "icons")
+        third_party = {a["id"]: a for a in cat["third_party_apps"]}
+        distrobox = {a["id"]: a for a in cat["distrobox_apps"]}
+        for aid, container in (
+            ("misterDM", third_party),
+            ("zapfast", third_party),
+            ("davinci-resolve", distrobox),
+            ("vscode-sadeem-box", distrobox),
+            ("google-chrome-sadeem-box", distrobox),
+        ):
+            app = container[aid]
+            iurl = str(app.get("icon_url") or "")
+            self.assertTrue(
+                iurl.startswith("https://"),
+                f"Expected official https icon_url for {aid}, got: {iurl!r}",
+            )
+            emb = app.get("embedded_icon")
+            self.assertTrue(emb and os.path.isfile(os.path.join(icons_dir, emb)), f"Missing embedded icon for {aid}: {emb}")
+
         for key in ("third_party_apps", "distrobox_apps"):
             for app in cat[key]:
                 emb = app.get("embedded_icon")
                 if emb:
                     self.assertTrue(
                         os.path.isfile(os.path.join(icons_dir, emb)),
-                        f"Missing embedded SVG icon: {emb}",
+                        f"Missing embedded icon: {emb}",
                     )
         # When local AppStream cache exists on system, verify featured Flatpaks resolve to real PNGs
         if os.path.isdir("/var/lib/flatpak/appstream/flathub/x86_64/active/icons/128x128"):
@@ -719,6 +737,134 @@ class TestQueueAndPackaging(unittest.TestCase):
                     cfile=os.path.join(tmp, f"mod_{idx}.pyc"),
                     doraise=True,
                 )
+
+    def test_icon_url_priority_async_download_and_picture_update(self):
+        import base64
+        from ui.widgets import (
+            fetch_image_async,
+            get_cached_image_path,
+            load_image_async,
+            resolve_app_icon_plan,
+        )
+
+        # Valid 1x1 transparent PNG payload
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        )
+        hits = {"icon": 0}
+
+        class _IconHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/official.png":
+                    hits["icon"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(tiny_png)))
+                    self.end_headers()
+                    self.wfile.write(tiny_png)
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"<!DOCTYPE html><html>404</html>")
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _IconHandler) as httpd:
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    cache_dir = os.path.join(tmp, "icons")
+                    url = f"http://127.0.0.1:{port}/official.png"
+                    app_entry = {
+                        "id": "zapfast",
+                        "backend": "github",
+                        "icon": os.path.join(SHARE_DIR, "icons", "zapfast.svg"),
+                        "embedded_icon": "zapfast.svg",
+                        "icon_url": url,
+                    }
+
+                    # Before download: local fallback exists, yet should_fetch_remote must be True
+                    plan_before = resolve_app_icon_plan(app_entry, cache_dir=cache_dir)
+                    self.assertEqual(plan_before["cached_remote"], "")
+                    self.assertTrue(os.path.isfile(plan_before["embedded_path"]))
+                    self.assertTrue(plan_before["should_fetch_remote"])
+
+                    # Async download updates callback immediately
+                    ready_evt = threading.Event()
+                    ready_paths: list[str] = []
+
+                    def _sync_dispatch(fn, *args):
+                        return fn(*args)
+
+                    fetch_image_async(
+                        url,
+                        lambda p: (ready_paths.append(p), ready_evt.set()),
+                        cache_dir=cache_dir,
+                        ui_dispatch=_sync_dispatch,
+                    )
+                    self.assertTrue(ready_evt.wait(timeout=5.0))
+                    expected_cache = get_cached_image_path(url, cache_dir=cache_dir)
+                    self.assertEqual(ready_paths, [expected_cache])
+                    self.assertTrue(os.path.isfile(expected_cache))
+                    self.assertEqual(hits["icon"], 1)
+
+                    # After download: cached remote icon_url beats embedded_icon & explicit local icon
+                    plan_after = resolve_app_icon_plan(app_entry, cache_dir=cache_dir)
+                    self.assertEqual(plan_after["cached_remote"], expected_cache)
+                    self.assertFalse(plan_after["should_fetch_remote"])
+
+                    # Cached hit must also update both Gtk.Image-like and Gtk.Picture-like widgets
+                    import gi
+                    gi.require_version("Gtk", "4.0")
+                    from gi.repository import Gtk
+
+                    class _FakeImage:
+                        def __init__(self):
+                            self.paintable = None
+                            self.pixel_size = 0
+
+                        def set_from_paintable(self, tex):
+                            self.paintable = tex
+
+                        def set_pixel_size(self, sz):
+                            self.pixel_size = sz
+
+                    class _FakePicture:
+                        def __init__(self):
+                            self.paintable = None
+
+                        def set_paintable(self, tex):
+                            self.paintable = tex
+
+                    f_img = _FakeImage()
+                    f_pic = _FakePicture()
+                    load_image_async(url, f_img, 48, 48, cache_dir=cache_dir, ui_dispatch=_sync_dispatch)
+                    load_image_async(url, f_pic, 64, 64, cache_dir=cache_dir, ui_dispatch=_sync_dispatch)
+                    self.assertIsNotNone(f_img.paintable)
+                    self.assertEqual(f_img.pixel_size, 48)
+                    self.assertIsNotNone(f_pic.paintable)
+                    self.assertEqual(hits["icon"], 1)  # served from cache without re-fetching
+
+                    # Reject HTML 404 responses so cache is never poisoned
+                    bad_url = f"http://127.0.0.1:{port}/missing.png"
+                    fetch_image_async(bad_url, lambda _p: None, cache_dir=cache_dir, ui_dispatch=_sync_dispatch)
+                    # Give worker thread a moment to settle
+                    threading.Event().wait(0.2)
+                    self.assertFalse(os.path.exists(get_cached_image_path(bad_url, cache_dir=cache_dir)))
+
+                    # Spec installs both .svg and .png icons in icons/
+                    with open(os.path.join(REPO_ROOT, "sadeem-store.spec"), "r", encoding="utf-8") as sf:
+                        spec_txt = sf.read()
+                    self.assertIn("*.svg", spec_txt)
+                    self.assertIn("*.png", spec_txt)
+                    self.assertIn("1.0.1", spec_txt)
+                    # Silence unused Gtk import warning
+                    self.assertIsNotNone(Gtk)
+            finally:
+                httpd.shutdown()
 
     def test_gtk_widgets_when_display_available(self):
         import gi

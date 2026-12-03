@@ -232,110 +232,259 @@ def safe_icon_name(candidates: list[str]) -> str:
     return candidates[-1] if candidates else "application-x-executable-symbolic"
 
 
+_IMAGE_FETCH_LOCK = threading.Lock()
+_IMAGE_FETCH_WAITERS: dict[str, list[Callable[[str], None]]] = {}
+
+
+def get_cached_image_path(url: str, *, cache_dir: str = ICON_CACHE_DIR) -> str:
+    """Return deterministic cache path for a remote image or icon URL."""
+    clean = str(url or "").strip()
+    digest = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:24]
+    path_part = clean.split("?", 1)[0].split("#", 1)[0].lower()
+    if path_part.endswith(".svg"):
+        ext = ".svg"
+    elif path_part.endswith(".png"):
+        ext = ".png"
+    elif path_part.endswith(".webp"):
+        ext = ".webp"
+    elif path_part.endswith(".jpg") or path_part.endswith(".jpeg"):
+        ext = ".jpg"
+    else:
+        ext = ".img"
+    return os.path.join(cache_dir, f"{digest}{ext}")
+
+
+def _looks_like_valid_image(data: bytes, url: str) -> bool:
+    if not data:
+        return False
+    head = data[:512].lstrip().lower()
+    if head.startswith(b"<!doctype html") or head.startswith(b"<html"):
+        return False
+    if url.lower().split("?", 1)[0].endswith(".svg") or head.startswith(b"<svg") or b"<svg" in head:
+        return b"<svg" in head or b"<svg" in data[:4096].lower()
+    return True
+
+
+def _apply_pixbuf_to_widget(path: str, widget: Any, width: int, height: int) -> bool:
+    """Decode local image path and apply it immediately to Gtk.Image or Gtk.Picture."""
+    try:
+        if width > 0 and height > 0:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, width, height, True)
+        else:
+            pb = GdkPixbuf.Pixbuf.new_from_file(path)
+        tex = Gdk.Texture.new_for_pixbuf(pb)
+        if hasattr(widget, "set_from_paintable"):
+            widget.set_from_paintable(tex)
+            if hasattr(widget, "set_pixel_size") and max(width, height) > 0:
+                widget.set_pixel_size(max(width, height))
+            return True
+        if hasattr(widget, "set_paintable"):
+            widget.set_paintable(tex)
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _load_pixbuf_into_image(path: str, img: Any, size: int) -> bool:
+    return _apply_pixbuf_to_widget(path, img, size, size)
+
+
+def fetch_image_async(
+    url: str,
+    on_ready: Callable[[str], None],
+    *,
+    cache_dir: str = MEDIA_CACHE_DIR,
+    ui_dispatch: Callable[..., Any] = GLib.idle_add,
+    urlopen_fn: Optional[Callable[..., Any]] = None,
+) -> Optional[str]:
+    """
+    Download and atomically cache a remote image/icon URL in background.
+    Invokes `on_ready(cache_path)` on the UI thread immediately on cache hit or completion.
+    """
+    clean = str(url or "").strip()
+    if not (clean.startswith("https://") or clean.startswith("http://")):
+        return None
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = get_cached_image_path(clean, cache_dir=cache_dir)
+
+    if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
+        ui_dispatch(lambda p=cache_path: (on_ready(p), False)[1])
+        return cache_path
+
+    def _notify(path: str) -> None:
+        ui_dispatch(lambda p=path: (on_ready(p), False)[1])
+
+    with _IMAGE_FETCH_LOCK:
+        waiters = _IMAGE_FETCH_WAITERS.get(cache_path)
+        if waiters is not None:
+            waiters.append(_notify)
+            return cache_path
+        _IMAGE_FETCH_WAITERS[cache_path] = [_notify]
+
+    open_fn = urlopen_fn or urllib.request.urlopen
+
+    def _worker() -> None:
+        pending_callbacks: list[Callable[[str], None]] = []
+        ok = False
+        try:
+            req = urllib.request.Request(clean, headers={"User-Agent": USER_AGENT})
+            with open_fn(req, timeout=12) as resp:
+                data = resp.read(5 * 1024 * 1024)
+            if _looks_like_valid_image(data, clean):
+                atomic_write_bytes(cache_path, data)
+                ok = True
+        except Exception:
+            ok = False
+        finally:
+            with _IMAGE_FETCH_LOCK:
+                pending_callbacks = _IMAGE_FETCH_WAITERS.pop(cache_path, [])
+        if ok:
+            for cb in pending_callbacks:
+                try:
+                    cb(cache_path)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return cache_path
+
+
 def load_image_async(
     url: str,
-    target_image: Gtk.Image,
+    target_widget: Any,
     width: int,
     height: int,
     *,
     cache_dir: str = MEDIA_CACHE_DIR,
+    ui_dispatch: Callable[..., Any] = GLib.idle_add,
+    urlopen_fn: Optional[Callable[..., Any]] = None,
 ) -> None:
-    """Download and cache an image URL in background and set it on target_image safely."""
-    if not url or not (url.startswith("https://") or url.startswith("http://")):
-        return
-    os.makedirs(cache_dir, exist_ok=True)
-    digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
-    ext = ".svg" if url.lower().split("?", 1)[0].endswith(".svg") else ".img"
-    cache_path = os.path.join(cache_dir, f"{digest}{ext}")
-
-    def _apply_file(path: str) -> bool:
-        try:
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, width, height, True)
-            tex = Gdk.Texture.new_for_pixbuf(pb)
-            target_image.set_from_paintable(tex)
-            target_image.set_pixel_size(max(width, height))
-        except Exception:
-            pass
-        return False
-
-    if os.path.isfile(cache_path) and os.path.getsize(cache_path) > 0:
-        GLib.idle_add(_apply_file, cache_path)
-        return
-
-    def _worker() -> None:
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = resp.read(5 * 1024 * 1024)
-            if data:
-                atomic_write_bytes(cache_path, data)
-                GLib.idle_add(_apply_file, cache_path)
-        except Exception:
-            pass
-
-    threading.Thread(target=_worker, daemon=True).start()
+    """Download and cache an image URL in background and update Gtk.Image or Gtk.Picture."""
+    fetch_image_async(
+        url,
+        lambda path: _apply_pixbuf_to_widget(path, target_widget, width, height),
+        cache_dir=cache_dir,
+        ui_dispatch=ui_dispatch,
+        urlopen_fn=urlopen_fn,
+    )
 
 
-def _load_pixbuf_into_image(path: str, img: Gtk.Image, size: int) -> bool:
-    try:
-        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
-        img.set_from_paintable(Gdk.Texture.new_for_pixbuf(pb))
-        return True
-    except Exception:
-        return False
+def find_embedded_icon_path(
+    app: dict[str, Any],
+    *,
+    embedded_dir: str = EMBEDDED_ICONS_DIR,
+) -> str:
+    """Locate local offline fallback icon (.png or .svg) inside embedded icons directory."""
+    app_id = str(app.get("id") or "").strip()
+    meta = app.get("metadata") or {}
+    embedded = str(app.get("embedded_icon") or meta.get("embedded_icon") or "").strip()
+    candidates: list[str] = []
+    if embedded:
+        candidates.append(os.path.join(embedded_dir, embedded))
+    if app_id:
+        for ext in (".png", ".svg"):
+            candidates.append(os.path.join(embedded_dir, f"{app_id}{ext}"))
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return ""
 
 
-def build_app_icon(app: dict[str, Any], size: int = 48) -> Gtk.Image:
-    """Build a Gtk.Image from AppStream icon, embedded SVG, theme icon, or cached remote icon_url."""
-    img = Gtk.Image()
-    img.set_pixel_size(size)
+def resolve_app_icon_plan(
+    app: dict[str, Any],
+    *,
+    cache_dir: str = ICON_CACHE_DIR,
+    embedded_dir: str = EMBEDDED_ICONS_DIR,
+) -> dict[str, Any]:
+    """
+    Compute icon resolution plan giving cached/remote `icon_url` top priority
+    over local/embedded fallback artwork (except local AppStream cache for Flatpak).
+    """
     app_id = str(app.get("id") or "").strip()
     backend = str(app.get("backend") or "flatpak")
     meta = app.get("metadata") or {}
     icon_val = str(app.get("icon") or "").strip()
-    fallback = str(app.get("fallback_icon") or meta.get("fallback_icon") or "application-x-executable-symbolic")
+    icon_url = str(app.get("icon_url") or meta.get("icon_url") or "").strip()
+    if not icon_url and backend == "flatpak" and app_id:
+        icon_url = f"{FLATHUB_ICON_BASE}/{app_id}.png"
+    is_http_url = icon_url.startswith("https://") or icon_url.startswith("http://")
 
-    # 1. Explicit file path
-    if icon_val and os.path.isfile(icon_val) and _load_pixbuf_into_image(icon_val, img, size):
+    cached_remote = ""
+    if is_http_url:
+        cand_cache = get_cached_image_path(icon_url, cache_dir=cache_dir)
+        if os.path.isfile(cand_cache) and os.path.getsize(cand_cache) > 0:
+            cached_remote = cand_cache
+
+    local_appstream = resolve_local_appstream_icon(app_id) if (backend == "flatpak" and app_id) else ""
+    explicit_file = icon_val if (icon_val and os.path.isfile(icon_val)) else ""
+    embedded_path = find_embedded_icon_path(app, embedded_dir=embedded_dir)
+    should_fetch_remote = bool(is_http_url and not cached_remote and not local_appstream)
+
+    return {
+        "icon_url": icon_url if is_http_url else "",
+        "cached_remote": cached_remote,
+        "local_appstream": local_appstream,
+        "explicit_file": explicit_file,
+        "embedded_path": embedded_path,
+        "should_fetch_remote": should_fetch_remote,
+        "icon_val": icon_val,
+        "app_id": app_id,
+        "fallback": str(app.get("fallback_icon") or meta.get("fallback_icon") or "application-x-executable-symbolic"),
+    }
+
+
+def build_app_icon(
+    app: dict[str, Any],
+    size: int = 48,
+    *,
+    cache_dir: str = ICON_CACHE_DIR,
+    embedded_dir: str = EMBEDDED_ICONS_DIR,
+) -> Gtk.Image:
+    """
+    Build a Gtk.Image giving downloaded `icon_url` (~/.cache/sadeem-store/icons/)
+    top priority over any local fallback, updating asynchronously on download completion.
+    """
+    img = Gtk.Image()
+    img.set_pixel_size(size)
+    plan = resolve_app_icon_plan(app, cache_dir=cache_dir, embedded_dir=embedded_dir)
+
+    # 1. Top priority: already-cached remote icon from `icon_url`
+    if plan["cached_remote"] and _apply_pixbuf_to_widget(plan["cached_remote"], img, size, size):
+        return img
+    if plan["cached_remote"]:
+        # Remove corrupted cache entry so async fetch can refresh cleanly
+        try:
+            os.unlink(plan["cached_remote"])
+            plan["should_fetch_remote"] = True
+        except OSError:
+            pass
+
+    # 2. Local AppStream cached PNG for Flatpak apps (already official Flathub artwork)
+    if plan["local_appstream"] and _apply_pixbuf_to_widget(plan["local_appstream"], img, size, size):
         return img
 
-    # 2. Local AppStream cached PNG for Flatpak apps
-    if backend == "flatpak" and app_id:
-        as_icon = resolve_local_appstream_icon(app_id)
-        if as_icon and _load_pixbuf_into_image(as_icon, img, size):
-            return img
+    # 3. Instant local fallback (shown momentarily until `icon_url` completes, or offline)
+    placed_local = False
+    if plan["explicit_file"] and _apply_pixbuf_to_widget(plan["explicit_file"], img, size, size):
+        placed_local = True
+    elif plan["embedded_path"] and _apply_pixbuf_to_widget(plan["embedded_path"], img, size, size):
+        placed_local = True
 
-    # 3. Embedded SVG fallback in usr/share/sadeem-store/icons/
-    embedded = str(app.get("embedded_icon") or meta.get("embedded_icon") or "").strip()
-    embedded_path = os.path.join(EMBEDDED_ICONS_DIR, embedded) if embedded else ""
-    if not (embedded_path and os.path.isfile(embedded_path)) and app_id:
-        cand_svg = os.path.join(EMBEDDED_ICONS_DIR, f"{app_id}.svg")
-        if os.path.isfile(cand_svg):
-            embedded_path = cand_svg
+    if not placed_local:
+        display = Gdk.Display.get_default()
+        chosen = ""
+        if display is not None:
+            theme = Gtk.IconTheme.get_for_display(display)
+            for cand in (plan["icon_val"], plan["app_id"]):
+                if cand and theme.has_icon(cand):
+                    chosen = cand
+                    break
+        img.set_from_icon_name(chosen or plan["fallback"])
 
-    # 4. System IconTheme lookup
-    display = Gdk.Display.get_default()
-    chosen = ""
-    if display is not None:
-        theme = Gtk.IconTheme.get_for_display(display)
-        for cand in (icon_val, app_id):
-            if cand and theme.has_icon(cand):
-                chosen = cand
-                break
-
-    if chosen:
-        img.set_from_icon_name(chosen)
-    elif embedded_path and os.path.isfile(embedded_path) and _load_pixbuf_into_image(embedded_path, img, size):
-        pass
-    else:
-        img.set_from_icon_name(fallback)
-
-    # 5. Remote icon_url (cached in ~/.cache/sadeem-store/icons/)
-    icon_url = str(app.get("icon_url") or "").strip()
-    if not icon_url and backend == "flatpak" and app_id and not chosen:
-        icon_url = f"{FLATHUB_ICON_BASE}/{app_id}.png"
-    if (not chosen) and icon_url:
-        load_image_async(icon_url, img, size, size, cache_dir=ICON_CACHE_DIR)
+    # 4. Async download from `icon_url` ALWAYS overrides local/theme/embedded fallback when ready
+    if plan["should_fetch_remote"] and plan["icon_url"]:
+        load_image_async(plan["icon_url"], img, size, size, cache_dir=cache_dir)
     return img
 
 

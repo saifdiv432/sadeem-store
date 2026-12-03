@@ -238,6 +238,8 @@ class StoreDB:
         for bcol in ("verified", "featured", "sadeem_pick", "popular"):
             d[bcol] = bool(d.get(bcol, 0))
         d["popularity_rank"] = int(d.get("popularity_rank") or 0)
+        if not d.get("icon_url") and isinstance(d.get("metadata"), dict):
+            d["icon_url"] = str(d["metadata"].get("icon_url") or "")
         return d
 
     def upsert_apps(self, apps: list[dict[str, Any]]) -> int:
