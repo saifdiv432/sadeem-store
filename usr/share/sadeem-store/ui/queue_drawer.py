@@ -150,6 +150,8 @@ class QueuePopover(Gtk.Popover):
         card.append(pbar)
 
         stats_parts: list[str] = [f"{int(task.progress * 100)}%"]
+        if task.message:
+            stats_parts.append(task.message)
         if task.speed_mbps > 0:
             stats_parts.append(f"{task.speed_mbps:.2f} MB/s")
         if task.total_bytes > 0:

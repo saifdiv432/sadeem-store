@@ -304,6 +304,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             on_check_system=self.check_system_updates_async,
             on_update_system=self.start_system_update,
             on_cancel_system=self.cancel_system_update,
+            on_cancel_apps=self.cancel_app_updates,
             on_reboot_now=self.prompt_reboot,
             on_cleanup_flatpak=self._cleanup_unused_flatpaks,
         )
@@ -989,21 +990,39 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             self._show_toast(t("toast_launch_failed", name=name))
 
     def check_app_updates_async(self) -> None:
+        GLib.idle_add(lambda: (self._updates_page.set_app_checking(True), False)[1])
+
         def _worker() -> None:
             fp_upds = self.flatpak.list_updates()
             gh_upds = self.github.check_updates(self.catalog_items)
             self._app_updates = fp_upds + gh_upds
-            GLib.idle_add(lambda: (self._updates_page.set_app_updates(self._app_updates), False)[1])
+            apps_active = any(
+                tk.action == "update" and tk.status in ("queued", "running", "retrying")
+                for tk in self.queue_mgr.list_tasks()
+            )
+            GLib.idle_add(
+                lambda: (
+                    self._updates_page.set_app_checking(False),
+                    self._updates_page.set_app_updates(self._app_updates, apps_active),
+                    False,
+                )[-1]
+            )
             GLib.idle_add(self._refresh_all_views)
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def check_system_updates_async(self) -> None:
+        GLib.idle_add(lambda: (self._updates_page.set_system_checking(True), False)[1])
+
         def _worker() -> None:
             self._sys_status = self.system.check_updates()
             active = self.queue_mgr.has_active_app("sadeem-os-image")
             GLib.idle_add(
-                lambda: (self._updates_page.set_system_status(self._sys_status, active), False)[1]
+                lambda: (
+                    self._updates_page.set_system_checking(False),
+                    self._updates_page.set_system_status(self._sys_status, active),
+                    False,
+                )[-1]
             )
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1014,7 +1033,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             if task.status == "done" and task.reboot_required:
                 self.prompt_reboot()
 
-        self.queue_mgr.enqueue(
+        task = self.queue_mgr.enqueue(
             app_id="sadeem-os-image",
             title=t("updates_sys_title"),
             action="sys_update",
@@ -1022,7 +1041,12 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             runner=self.system.run_system_upgrade,
             on_done=_done,
         )
-        self.check_system_updates_async()
+        self._updates_page.sync_task_progress(task)
+
+    def cancel_app_updates(self) -> None:
+        for task in self.queue_mgr.list_tasks():
+            if task.action == "update" and task.status in ("queued", "running", "retrying"):
+                self.queue_mgr.cancel_task(task.task_id)
 
     def cancel_system_update(self) -> None:
         for task in self.queue_mgr.list_tasks():
@@ -1110,7 +1134,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             dlg = Adw.AboutDialog(
                 application_name=t("app_title"),
                 application_icon="org.sadeem.Store",
-                version="1.0.0",
+                version="1.0.2",
                 developer_name="Sadeem OS",
                 license_type=Gtk.License.GPL_3_0,
                 comments=t("about_comments"),
@@ -1122,7 +1146,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 transient_for=self,
                 application_name=t("app_title"),
                 application_icon="org.sadeem.Store",
-                version="1.0.0",
+                version="1.0.2",
                 developer_name="Sadeem OS",
                 license_type=Gtk.License.GPL_3_0,
                 comments=t("about_comments"),
@@ -1130,10 +1154,12 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             )
             win.present()
 
-    def _on_queue_changed(self, _task: Optional[QueueTask]) -> None:
+    def _on_queue_changed(self, task: Optional[QueueTask]) -> None:
         count = self.queue_mgr.active_count()
         self._queue_badge.set_text(str(count))
         self._queue_badge.set_visible(count > 0)
+        if task is not None and hasattr(self, "_updates_page"):
+            self._updates_page.sync_task_progress(task)
 
     def _show_toast(self, text: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(text))

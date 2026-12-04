@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Updates page: responsive 2-column cards on wide screens + summary/maintenance card."""
+"""Updates page: responsive 2-column 4-state cards with live inline progress & logs."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from utils import format_bytes
 
 
 class UpdatesPage(Gtk.ScrolledWindow):
-    """Side-by-side (wide) / stacked (narrow) independent App & System update cards + summary."""
+    """4-state sequential App & System update cards with inline live progress and logs."""
 
     def __init__(
         self,
@@ -30,6 +30,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
         on_update_system: Callable[[], None],
         on_cancel_system: Callable[[], None],
         on_reboot_now: Callable[[], None],
+        on_cancel_apps: Optional[Callable[[], None]] = None,
         on_cleanup_flatpak: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__()
@@ -41,9 +42,18 @@ class UpdatesPage(Gtk.ScrolledWindow):
         self.on_check_system = on_check_system
         self.on_update_system = on_update_system
         self.on_cancel_system = on_cancel_system
+        self.on_cancel_apps = on_cancel_apps or (lambda: None)
         self.on_reboot_now = on_reboot_now
         self.on_cleanup_flatpak = on_cleanup_flatpak
+
         self._last_checked_str = t("updates_never_checked")
+        self._apps_state = "idle"
+        self._sys_state = "idle"
+        self._apps_checked = False
+        self._sys_info: dict[str, Any] = {}
+        self._app_updates: list[dict[str, Any]] = []
+        self._last_sys_log_count = 0
+        self._last_apps_log_count = 0
 
         clamp = Adw.Clamp()
         clamp.set_maximum_size(1060)
@@ -66,14 +76,14 @@ class UpdatesPage(Gtk.ScrolledWindow):
             )
         )
 
-        # Single clear reboot banner
+        # Single clear top reboot banner when a new deployment is staged
         self._reboot_banner = Adw.Banner(title=t("updates_sys_pending_reboot"))
         self._reboot_banner.set_button_label(t("updates_reboot_btn"))
         self._reboot_banner.set_revealed(False)
         self._reboot_banner.connect("button-clicked", lambda _b: self.on_reboot_now())
         root.append(self._reboot_banner)
 
-        # Responsive 2-column grid (2 side-by-side equal cards at >= 900px, wraps vertically on narrow)
+        # Responsive 2-column grid (wraps vertically on narrow screens)
         columns_flow = Gtk.FlowBox()
         columns_flow.set_selection_mode(Gtk.SelectionMode.NONE)
         columns_flow.set_homogeneous(True)
@@ -83,7 +93,9 @@ class UpdatesPage(Gtk.ScrolledWindow):
         columns_flow.set_column_spacing(16)
         root.append(columns_flow)
 
-        # Card 1: Application Updates
+        # ------------------------------------------------------------------
+        # Card 1: Application Updates (4 sequential states)
+        # ------------------------------------------------------------------
         apps_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         apps_card.add_css_class("sadeem-app-card")
         apps_card.set_size_request(320, -1)
@@ -93,24 +105,45 @@ class UpdatesPage(Gtk.ScrolledWindow):
             title=GLib.markup_escape_text(t("updates_apps_title"), -1),
             description=GLib.markup_escape_text(t("updates_apps_desc"), -1),
         )
-        apps_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self._check_apps_btn = Gtk.Button(label=t("updates_apps_check"))
-        self._check_apps_btn.add_css_class("flat")
-        self._check_apps_btn.connect("clicked", lambda _b: self.on_check_apps())
-        apps_btns.append(self._check_apps_btn)
-
-        self._update_apps_btn = Gtk.Button(label=t("updates_apps_btn"))
-        self._update_apps_btn.add_css_class("sadeem-install-btn")
-        self._update_apps_btn.set_sensitive(False)
-        self._update_apps_btn.connect("clicked", lambda _b: self.on_update_all_apps())
-        apps_btns.append(self._update_apps_btn)
-
         apps_card.append(self._apps_group)
-        apps_card.append(apps_btns)
-        columns_flow.insert(apps_card, -1)
         self._app_rows: list[Gtk.Widget] = []
 
-        # Card 2: System & Hardware Updates
+        (
+            self._apps_progress_box,
+            self._apps_stage_lbl,
+            self._apps_progress_bar,
+            self._apps_log_exp,
+            self._apps_log_tv,
+        ) = self._build_inline_progress_panel(t("updates_apps_running_desc"))
+        apps_card.append(self._apps_progress_box)
+
+        apps_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._apps_primary_btn = Gtk.Button(label=t("updates_apps_check_btn"))
+        self._apps_primary_btn.add_css_class("suggested-action")
+        self._apps_primary_btn.add_css_class("pill")
+        self._apps_primary_btn.connect("clicked", self._on_apps_primary_clicked)
+        apps_btns.append(self._apps_primary_btn)
+
+        self._apps_recheck_btn = Gtk.Button(label=t("updates_apps_recheck_btn"))
+        self._apps_recheck_btn.add_css_class("flat")
+        self._apps_recheck_btn.add_css_class("pill")
+        self._apps_recheck_btn.set_visible(False)
+        self._apps_recheck_btn.connect("clicked", lambda _b: self.on_check_apps())
+        apps_btns.append(self._apps_recheck_btn)
+
+        self._apps_cancel_btn = Gtk.Button(label=t("updates_sys_cancel"))
+        self._apps_cancel_btn.add_css_class("destructive-action")
+        self._apps_cancel_btn.add_css_class("pill")
+        self._apps_cancel_btn.set_visible(False)
+        self._apps_cancel_btn.connect("clicked", lambda _b: self.on_cancel_apps())
+        apps_btns.append(self._apps_cancel_btn)
+
+        apps_card.append(apps_btns)
+        columns_flow.insert(apps_card, -1)
+
+        # ------------------------------------------------------------------
+        # Card 2: System & Firmware Updates (4 sequential states)
+        # ------------------------------------------------------------------
         sys_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         sys_card.add_css_class("sadeem-app-card")
         sys_card.set_size_request(320, -1)
@@ -120,29 +153,52 @@ class UpdatesPage(Gtk.ScrolledWindow):
             title=GLib.markup_escape_text(t("updates_sys_title"), -1),
             description=GLib.markup_escape_text(t("updates_sys_desc"), -1),
         )
-        sys_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self._check_sys_btn = Gtk.Button(label=t("updates_sys_check"))
-        self._check_sys_btn.add_css_class("flat")
-        self._check_sys_btn.connect("clicked", lambda _b: self.on_check_system())
-        sys_btns.append(self._check_sys_btn)
-
-        self._cancel_sys_btn = Gtk.Button(label=t("updates_sys_cancel"))
-        self._cancel_sys_btn.add_css_class("destructive-action")
-        self._cancel_sys_btn.set_visible(False)
-        self._cancel_sys_btn.connect("clicked", lambda _b: self.on_cancel_system())
-        sys_btns.append(self._cancel_sys_btn)
-
-        self._update_sys_btn = Gtk.Button(label=t("updates_sys_btn"))
-        self._update_sys_btn.add_css_class("suggested-action")
-        self._update_sys_btn.connect("clicked", lambda _b: self.on_update_system())
-        sys_btns.append(self._update_sys_btn)
-
         sys_card.append(self._sys_group)
-        sys_card.append(sys_btns)
-        columns_flow.insert(sys_card, -1)
         self._sys_rows: list[Gtk.Widget] = []
 
+        (
+            self._sys_progress_box,
+            self._sys_stage_lbl,
+            self._sys_progress_bar,
+            self._sys_log_exp,
+            self._sys_log_tv,
+        ) = self._build_inline_progress_panel(t("updates_sys_running_desc"))
+        sys_card.append(self._sys_progress_box)
+
+        sys_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self._sys_primary_btn = Gtk.Button(label=t("updates_sys_check_btn"))
+        self._sys_primary_btn.add_css_class("suggested-action")
+        self._sys_primary_btn.add_css_class("pill")
+        self._sys_primary_btn.connect("clicked", self._on_sys_primary_clicked)
+        sys_btns.append(self._sys_primary_btn)
+
+        self._sys_recheck_btn = Gtk.Button(label=t("updates_sys_recheck_btn"))
+        self._sys_recheck_btn.add_css_class("flat")
+        self._sys_recheck_btn.add_css_class("pill")
+        self._sys_recheck_btn.set_visible(False)
+        self._sys_recheck_btn.connect("clicked", lambda _b: self.on_check_system())
+        sys_btns.append(self._sys_recheck_btn)
+
+        self._sys_cancel_btn = Gtk.Button(label=t("updates_sys_cancel"))
+        self._sys_cancel_btn.add_css_class("destructive-action")
+        self._sys_cancel_btn.add_css_class("pill")
+        self._sys_cancel_btn.set_visible(False)
+        self._sys_cancel_btn.connect("clicked", lambda _b: self.on_cancel_system())
+        sys_btns.append(self._sys_cancel_btn)
+
+        self._sys_reboot_btn = Gtk.Button(label=t("updates_reboot_btn"))
+        self._sys_reboot_btn.add_css_class("suggested-action")
+        self._sys_reboot_btn.add_css_class("pill")
+        self._sys_reboot_btn.set_visible(False)
+        self._sys_reboot_btn.connect("clicked", lambda _b: self.on_reboot_now())
+        sys_btns.append(self._sys_reboot_btn)
+
+        sys_card.append(sys_btns)
+        columns_flow.insert(sys_card, -1)
+
+        # ------------------------------------------------------------------
         # Summary & Maintenance Card beneath the 2 columns
+        # ------------------------------------------------------------------
         self._summary_group = Adw.PreferencesGroup(
             title=GLib.markup_escape_text(t("updates_summary_title"), -1),
         )
@@ -185,28 +241,144 @@ class UpdatesPage(Gtk.ScrolledWindow):
         self._changelog_exp.set_visible(False)
         root.append(self._changelog_exp)
 
+        # Render initial readiness rows cleanly without conflicting buttons
+        self._render_apps_rows(initial=True)
+        self._render_sys_rows(initial=True)
+
+    @staticmethod
+    def _build_inline_progress_panel(
+        default_stage: str,
+    ) -> tuple[Gtk.Box, Gtk.Label, Gtk.ProgressBar, Gtk.Expander, Gtk.TextView]:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_visible(False)
+
+        stage_lbl = Gtk.Label(label=default_stage, xalign=0)
+        stage_lbl.add_css_class("caption")
+        stage_lbl.set_wrap(True)
+        box.append(stage_lbl)
+
+        pbar = Gtk.ProgressBar()
+        pbar.set_show_text(True)
+        pbar.set_fraction(0.0)
+        pbar.set_text("0%")
+        box.append(pbar)
+
+        exp = Gtk.Expander(label=t("updates_sys_live_log"))
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_monospace(True)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        sc = Gtk.ScrolledWindow()
+        sc.set_min_content_height(120)
+        sc.set_child(tv)
+        exp.set_child(sc)
+        box.append(exp)
+        return box, stage_lbl, pbar, exp, tv
+
+    def get_apps_state(self) -> str:
+        return self._apps_state
+
+    def get_system_state(self) -> str:
+        return self._sys_state
+
     def _mark_checked_now(self) -> None:
         self._last_checked_str = datetime.now().strftime("%Y-%m-%d %H:%M")
         self._last_check_row.set_title(t("updates_last_checked", time=self._last_checked_str))
 
-    def set_app_updates(self, updates: list[dict[str, Any]]) -> None:
-        self._mark_checked_now()
+    def _on_apps_primary_clicked(self, _btn: Gtk.Button) -> None:
+        if self._apps_state == "available":
+            self.on_update_all_apps()
+        elif self._apps_state == "idle":
+            self.on_check_apps()
+
+    def _on_sys_primary_clicked(self, _btn: Gtk.Button) -> None:
+        if self._sys_state == "available":
+            self.on_update_system()
+        elif self._sys_state == "idle":
+            self.on_check_system()
+
+    def set_app_checking(self, checking: bool) -> None:
+        if self._apps_state == "running":
+            return
+        self._apps_primary_btn.set_sensitive(not checking)
+        self._apps_recheck_btn.set_sensitive(not checking)
+        if checking:
+            self._apps_primary_btn.set_label(t("updates_apps_checking"))
+        else:
+            self._apply_apps_button_state()
+
+    def set_system_checking(self, checking: bool) -> None:
+        if self._sys_state == "running":
+            return
+        self._sys_primary_btn.set_sensitive(not checking)
+        self._sys_recheck_btn.set_sensitive(not checking)
+        if checking:
+            self._sys_primary_btn.set_label(t("updates_sys_checking"))
+        else:
+            self._apply_sys_button_state()
+
+    def _apply_apps_button_state(self) -> None:
+        running = self._apps_state == "running"
+        available = self._apps_state == "available"
+        self._apps_progress_box.set_visible(running)
+        self._apps_cancel_btn.set_visible(running)
+        self._apps_primary_btn.set_visible(not running)
+        self._apps_primary_btn.set_sensitive(True)
+        self._apps_recheck_btn.set_visible(available and not running)
+        self._apps_recheck_btn.set_sensitive(True)
+        if available:
+            self._apps_primary_btn.set_label(t("updates_apps_install_btn"))
+        else:
+            self._apps_primary_btn.set_label(t("updates_apps_check_btn"))
+
+    def _apply_sys_button_state(self) -> None:
+        running = self._sys_state == "running"
+        available = self._sys_state == "available"
+        reboot_ready = self._sys_state == "reboot_ready"
+
+        self._sys_progress_box.set_visible(running)
+        self._sys_cancel_btn.set_visible(running)
+        self._sys_reboot_btn.set_visible(reboot_ready and not running)
+        self._sys_primary_btn.set_visible((not running) and (not reboot_ready))
+        self._sys_primary_btn.set_sensitive(True)
+        self._sys_recheck_btn.set_visible(available and not running)
+        self._sys_recheck_btn.set_sensitive(True)
+
+        if available:
+            self._sys_primary_btn.set_label(t("updates_sys_install_btn"))
+        else:
+            self._sys_primary_btn.set_label(t("updates_sys_check_btn"))
+
+    def _render_apps_rows(self, *, initial: bool = False) -> None:
         for r in self._app_rows:
             self._apps_group.remove(r)
         self._app_rows.clear()
 
-        if not updates:
-            self._update_apps_btn.set_sensitive(False)
-            row = Adw.ActionRow(title=t("updates_apps_none"))
-            row.add_prefix(
-                Gtk.Image.new_from_icon_name(safe_icon_name(["emblem-ok-symbolic", "object-select-symbolic"]))
+        if not self._app_updates:
+            msg = t("updates_never_checked") if initial else t("updates_apps_none")
+            icon_candidates = (
+                ["system-software-update-symbolic", "view-refresh-symbolic"]
+                if initial
+                else ["emblem-ok-symbolic", "object-select-symbolic"]
             )
+            row = Adw.ActionRow(title=msg)
+            row.set_use_markup(False)
+            row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(icon_candidates)))
             self._apps_group.add(row)
             self._app_rows.append(row)
             return
 
-        self._update_apps_btn.set_sensitive(True)
-        for upd in updates:
+        summary_row = Adw.ActionRow(
+            title=t("updates_apps_avail", count=len(self._app_updates)),
+        )
+        summary_row.set_use_markup(False)
+        summary_row.add_prefix(
+            Gtk.Image.new_from_icon_name(safe_icon_name(["software-update-available-symbolic"]))
+        )
+        self._apps_group.add(summary_row)
+        self._app_rows.append(summary_row)
+
+        for upd in self._app_updates:
             row = Adw.ActionRow()
             row.set_use_markup(False)
             row.set_title(str(upd.get("name") or upd.get("id")))
@@ -221,54 +393,75 @@ class UpdatesPage(Gtk.ScrolledWindow):
             btn = Gtk.Button(label=t("btn_update"))
             btn.add_css_class("flat")
             btn.set_valign(Gtk.Align.CENTER)
+            btn.set_sensitive(self._apps_state != "running")
             btn.connect("clicked", lambda _b, u=upd: self.on_update_single_app(u))
             row.add_suffix(btn)
 
             self._apps_group.add(row)
             self._app_rows.append(row)
 
-    def set_system_status(self, info: dict[str, Any], sys_task_active: bool = False) -> None:
-        self._mark_checked_now()
+    def _render_sys_rows(self, *, initial: bool = False) -> None:
         for r in self._sys_rows:
             self._sys_group.remove(r)
         self._sys_rows.clear()
 
-        guard = str(info.get("guard") or "ready")
-        booted = info.get("booted") or {}
-        fw_list = info.get("firmware_updates") or []
-        changelog = info.get("changelog") or []
-
-        self._cancel_sys_btn.set_visible(sys_task_active)
-        self._update_sys_btn.set_sensitive((not sys_task_active) and (guard == "ready"))
-        self._reboot_banner.set_revealed(guard == "pending_reboot")
-
-        if booted.get("version"):
-            self._os_summary_row.set_subtitle(
-                f"Sadeem OS {booted['version']}  •  {booted.get('origin') or ''}".strip(" •")
+        if initial:
+            row = Adw.ActionRow(title=t("updates_never_checked"))
+            row.set_use_markup(False)
+            row.add_prefix(
+                Gtk.Image.new_from_icon_name(safe_icon_name(["computer-symbolic", "view-refresh-symbolic"]))
             )
+            self._sys_group.add(row)
+            self._sys_rows.append(row)
+            return
 
-        if guard == "busy":
+        info = self._sys_info
+        guard = str(info.get("guard") or "ready")
+        fw_list = info.get("firmware_updates") or []
+        check_error = str(info.get("check_error") or "").strip()
+
+        if guard == "pending_reboot":
+            st_row = Adw.ActionRow(title=t("updates_sys_pending_reboot"))
+            st_row.set_use_markup(False)
+            st_row.add_prefix(
+                Gtk.Image.new_from_icon_name(safe_icon_name(["system-reboot-symbolic", "emblem-ok-symbolic"]))
+            )
+            self._sys_group.add(st_row)
+            self._sys_rows.append(st_row)
+        elif guard == "busy":
             st_row = Adw.ActionRow(title=t("updates_sys_busy_conflict"))
+            st_row.set_use_markup(False)
             st_row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["dialog-warning-symbolic"])))
             self._sys_group.add(st_row)
             self._sys_rows.append(st_row)
-        elif guard != "pending_reboot":
-            if info.get("has_updates"):
-                st_row = Adw.ActionRow(title=t("updates_sys_avail"))
-                st_row.add_prefix(
-                    Gtk.Image.new_from_icon_name(safe_icon_name(["software-update-available-symbolic"]))
-                )
-            else:
-                st_row = Adw.ActionRow(title=t("updates_sys_none"))
-                st_row.add_prefix(
-                    Gtk.Image.new_from_icon_name(safe_icon_name(["emblem-ok-symbolic", "object-select-symbolic"]))
-                )
+        elif info.get("has_updates"):
+            target_ver = str(info.get("ostree_target_version") or "").strip()
+            detail = f" ({target_ver})" if target_ver else ""
+            st_row = Adw.ActionRow(title=t("updates_sys_avail_detail", detail=detail))
+            st_row.set_use_markup(False)
+            st_row.add_prefix(
+                Gtk.Image.new_from_icon_name(safe_icon_name(["software-update-available-symbolic"]))
+            )
+            self._sys_group.add(st_row)
+            self._sys_rows.append(st_row)
+        elif check_error:
+            st_row = Adw.ActionRow(title=t("updates_sys_check_failed", detail=check_error))
+            st_row.set_use_markup(False)
+            st_row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["dialog-warning-symbolic"])))
+            self._sys_group.add(st_row)
+            self._sys_rows.append(st_row)
+        else:
+            st_row = Adw.ActionRow(title=t("updates_sys_none"))
+            st_row.set_use_markup(False)
+            st_row.add_prefix(
+                Gtk.Image.new_from_icon_name(safe_icon_name(["emblem-ok-symbolic", "object-select-symbolic"]))
+            )
             self._sys_group.add(st_row)
             self._sys_rows.append(st_row)
 
         for fw in fw_list:
             fw_row = Adw.ActionRow(
-                title=f"{fw.get('device', 'Firmware')} → {fw.get('version', '')}",
+                title=f"{fw.get('device', 'Hardware')} → {fw.get('version', '')}",
                 subtitle=fw.get("summary", ""),
             )
             fw_row.set_use_markup(False)
@@ -276,8 +469,91 @@ class UpdatesPage(Gtk.ScrolledWindow):
             self._sys_group.add(fw_row)
             self._sys_rows.append(fw_row)
 
+    def set_app_updates(self, updates: list[dict[str, Any]], app_task_active: bool = False) -> None:
+        self._mark_checked_now()
+        self._apps_checked = True
+        self._app_updates = list(updates or [])
+        if app_task_active:
+            self._apps_state = "running"
+        elif self._app_updates:
+            self._apps_state = "available"
+        else:
+            self._apps_state = "idle"
+        self._render_apps_rows(initial=False)
+        self._apply_apps_button_state()
+
+    def set_system_status(self, info: dict[str, Any], sys_task_active: bool = False) -> None:
+        self._mark_checked_now()
+        self._sys_info = dict(info or {})
+        guard = str(self._sys_info.get("guard") or "ready")
+        booted = self._sys_info.get("booted") or {}
+        changelog = self._sys_info.get("changelog") or []
+
+        if sys_task_active:
+            self._sys_state = "running"
+        elif guard == "pending_reboot":
+            self._sys_state = "reboot_ready"
+        elif guard == "ready" and self._sys_info.get("has_updates"):
+            self._sys_state = "available"
+        else:
+            self._sys_state = "idle"
+
+        self._reboot_banner.set_revealed(self._sys_state == "reboot_ready")
+        if booted.get("version"):
+            self._os_summary_row.set_subtitle(
+                f"Sadeem OS {booted['version']}  •  {booted.get('origin') or ''}".strip(" •")
+            )
+
+        self._render_sys_rows(initial=False)
+        self._apply_sys_button_state()
+
         if changelog:
             self._changelog_tv.get_buffer().set_text("\n".join(changelog))
             self._changelog_exp.set_visible(True)
         else:
             self._changelog_exp.set_visible(False)
+
+    def sync_task_progress(self, task: Any) -> None:
+        """Update inline progress bar, percentage, stage description, and live log from QueueTask."""
+        if task is None:
+            return
+        app_id = str(getattr(task, "app_id", "") or "")
+        action = str(getattr(task, "action", "") or "")
+        status = str(getattr(task, "status", "") or "")
+        progress = max(0.0, min(1.0, float(getattr(task, "progress", 0.0) or 0.0)))
+        message = str(getattr(task, "message", "") or "").strip()
+        logs = list(getattr(task, "logs", []) or [])
+        is_active = status in ("queued", "running", "retrying")
+
+        pct_str = f"{int(round(progress * 100))}%"
+
+        if app_id == "sadeem-os-image" or action == "sys_update":
+            if is_active:
+                self._sys_state = "running"
+                self._apply_sys_button_state()
+                self._sys_progress_bar.set_fraction(progress)
+                self._sys_progress_bar.set_text(pct_str)
+                self._sys_stage_lbl.set_text(message or t("updates_sys_running_desc"))
+                if len(logs) != self._last_sys_log_count:
+                    self._last_sys_log_count = len(logs)
+                    self._sys_log_tv.get_buffer().set_text("\n".join(logs[-120:]))
+            else:
+                self._last_sys_log_count = 0
+                if status in ("cancelled", "failed") and self._sys_state == "running":
+                    self._sys_state = "available" if self._sys_info.get("has_updates") else "idle"
+                    self._apply_sys_button_state()
+        elif action == "update" and app_id:
+            if is_active:
+                self._apps_state = "running"
+                self._apply_apps_button_state()
+                self._apps_progress_bar.set_fraction(progress)
+                self._apps_progress_bar.set_text(pct_str)
+                self._apps_stage_lbl.set_text(message or t("updates_apps_running_desc"))
+                if len(logs) != self._last_apps_log_count:
+                    self._last_apps_log_count = len(logs)
+                    self._apps_log_tv.get_buffer().set_text("\n".join(logs[-120:]))
+            else:
+                self._last_apps_log_count = 0
+                if status in ("done", "cancelled", "failed") and self._apps_state == "running":
+                    self._apps_state = "available" if self._app_updates else "idle"
+                    self._apply_apps_button_state()

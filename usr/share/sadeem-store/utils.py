@@ -3,15 +3,20 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import hashlib
 import json
 import os
+import pty
 import re
 import socket
 import stat
+import struct
 import subprocess
 import tarfile
 import tempfile
+import termios
 import threading
 import time
 import urllib.error
@@ -273,6 +278,127 @@ def run_streaming_command(
             except Exception:
                 pass
         rc = proc.wait()
+
+    if cancelled:
+        return -15, "\n".join(lines)
+    return rc, "\n".join(lines)
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_CR_LF_DELIM_RE = re.compile(r"(\r\n|\n|\r)")
+
+
+def run_pty_streaming_command(
+    argv: list[str],
+    on_line: Optional[Callable[[str, bool], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    env: Optional[dict[str, str]] = None,
+) -> tuple[int, str]:
+    """
+    Execute a command attached to a pseudo-TTY so tools like `rpm-ostree` emit
+    unbuffered carriage-return (\\r) progress updates live, splitting on both \\r and \\n.
+    Calls on_line(line, is_cr) safely without shell=True or preexec_fn.
+    """
+    proc_env = os.environ.copy()
+    proc_env.setdefault("LC_ALL", "C.UTF-8")
+    proc_env.setdefault("TERM", "xterm-256color")
+    if env:
+        proc_env.update(env)
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 140, 0, 0))
+    except Exception:
+        pass
+
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=slave_fd,
+        stderr=slave_fd,
+        close_fds=True,
+        env=proc_env,
+    )
+    os.close(slave_fd)
+
+    lines: list[str] = []
+    cancelled = False
+
+    def _watch_cancel() -> None:
+        nonlocal cancelled
+        if cancel_event is None:
+            return
+        while proc.poll() is None:
+            if cancel_event.wait(0.2):
+                cancelled = True
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                return
+
+    watcher = None
+    if cancel_event is not None:
+        watcher = threading.Thread(target=_watch_cancel, daemon=True)
+        watcher.start()
+
+    def _read_stream() -> None:
+        stream_buf = ""
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            try:
+                chunk = os.read(master_fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                break
+            if not chunk:
+                break
+            raw_text = chunk.decode("utf-8", errors="replace")
+            clean_text = _ANSI_ESCAPE_RE.sub("", raw_text)
+            stream_buf += clean_text
+
+            pos = 0
+            for m in _CR_LF_DELIM_RE.finditer(stream_buf):
+                seg = stream_buf[pos : m.start()]
+                delim = m.group(1)
+                pos = m.end()
+                is_cr = delim == "\r"
+                cleaned = seg.strip()
+                if cleaned:
+                    if (not is_cr) or ("error:" in cleaned.lower()):
+                        lines.append(cleaned)
+                    if on_line is not None:
+                        on_line(cleaned, is_cr)
+            stream_buf = stream_buf[pos:]
+
+            if stream_buf and any(
+                s in stream_buf for s in ("Fetching", "layers needed", "chunks needed", "%", "...")
+            ):
+                if on_line is not None:
+                    on_line(stream_buf.strip(), True)
+
+        if stream_buf.strip():
+            cleaned = stream_buf.strip()
+            lines.append(cleaned)
+            if on_line is not None:
+                on_line(cleaned, False)
+
+    reader = threading.Thread(target=_read_stream, daemon=True)
+    reader.start()
+    try:
+        rc = proc.wait()
+        reader.join(timeout=5)
+    finally:
+        try:
+            os.close(master_fd)
+        except OSError:
+            pass
 
     if cancelled:
         return -15, "\n".join(lines)

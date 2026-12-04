@@ -1,5 +1,5 @@
 Name:           sadeem-store
-Version:        %{?pkg_version}%{!?pkg_version:1.0.1}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.2}
 Release:        1
 Summary:        Sadeem Store — Modern Software Center for Sadeem OS (GTK4 + Libadwaita)
 License:        GPL-3.0-or-later
@@ -61,6 +61,11 @@ gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 %{_datadir}/icons/hicolor/scalable/apps/sadeem-store.svg
 
 %changelog
+* Fri Dec 04 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.2-1
+- Remove false sadeem-system process conflict block and rely solely on rpm-ostree status --json transaction state (auto-waiting/cancelling read-only check/refresh-md transactions)
+- Redesign Updates page with a clear 4-state sequential workflow and live inline ProgressBar, stage status, cancel control, and streaming log expander inside the update cards
+- Stream rpm-ostree upgrade via pseudo-TTY (pty.openpty) splitting on \\r and \\n with monotonic OstreeProgressTracker (0% -> 100%) and localized Arabic firmware phrasing ("البرامج الثابتة") across all 10 languages
+
 * Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.1-1
 - Prioritize downloaded/cached icon_url artwork over local fallbacks and support Gtk.Image/Gtk.Picture updates
 - Replace approximate third-party icons with official icons and HTTP 200 icon_url links for ZapFast, MisterDM, DaVinci Resolve, VSCode, and Google Chrome

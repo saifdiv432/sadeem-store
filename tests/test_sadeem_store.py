@@ -38,7 +38,11 @@ from backends.flatpak_backend import (
 )
 from backends.github_backend import GitHubBackend
 from backends.queue_manager import QueueManager, QueueTask, TaskContext
-from backends.system_backend import SystemBackend
+from backends.system_backend import (
+    OstreeProgressTracker,
+    SystemBackend,
+    classify_ostree_transaction,
+)
 from db import StoreDB, normalize_search_text
 from i18n import SUPPORTED_LANGS, TRANSLATIONS, set_lang, t
 from utils import (
@@ -643,7 +647,156 @@ class TestSystemBackendAndRetry(unittest.TestCase):
         for cmd in seen_cmds:
             self.assertNotIn("pkexec", cmd)
 
-    def test_network_retry_and_atomic_write(self):
+    def test_v102_conflict_guard_ignores_sadeem_system_and_handles_readonly_tx(self):
+        # 1. Even if sadeem-system is running, conflict guard relies purely on rpm-ostree status --json
+        idle_json = json.dumps({"transaction": None, "deployments": [{"booted": True, "version": "45.1"}]})
+        cmds_seen: list[list[str]] = []
+
+        def _runner(argv, _timeout):
+            cmds_seen.append(argv)
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=idle_json, stderr="")
+            if argv == ["rpm-ostree", "upgrade", "--check"]:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout="AvailableUpdate:\n  Version: 45.20261204.0\n  Digest: sha256:abcd\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb = SystemBackend(cmd_runner=_runner, sleep_fn=lambda _s: None)
+        self.assertEqual(sb.check_conflict_guard(), "ready")
+        chk = sb.check_updates()
+        self.assertTrue(chk["ostree_available"])
+        self.assertEqual(chk["ostree_target_version"], "45.20261204.0")
+        # Never invokes ps -eo or systemctl to block on sadeem-system process
+        self.assertFalse(any(cmd and cmd[0] == "ps" for cmd in cmds_seen))
+
+        # 2. Read-only transaction (`upgrade --check` / `refresh-md`) auto-cancels/waits before upgrade
+        state = {"tx": ["Upgrade", "--check"]}
+        upgrade_called = {"ok": False}
+
+        def _ro_cmd(argv, _timeout):
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"transaction": state["tx"], "deployments": [{"booted": True}]}),
+                    stderr="",
+                )
+            if argv == ["rpm-ostree", "cancel"]:
+                state["tx"] = None
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        def _pty_ok(_argv, on_line, _cancel):
+            upgrade_called["ok"] = True
+            for seg, is_cr in (
+                ("Pulling manifest: ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem:45", False),
+                ("layers needed: 2", False),
+                ("[1/2] Fetching ostree chunk aaaa (60 MB)", True),
+                ("50%", True),
+                ("[1/2] Fetching ostree chunk aaaa done", False),
+                ("[2/2] Fetching ostree chunk bbbb (40 MB)", True),
+                ("[2/2] Fetching ostree chunk bbbb done", False),
+                ("Resolving dependencies...done", False),
+                ("Checking out packages...done", False),
+                ("Running pre scripts...done", False),
+                ("Staging deployment...done", False),
+                ("Changes queued for next boot.", False),
+            ):
+                on_line(seg, is_cr)
+            return 0, "Changes queued for next boot."
+
+        sb_ro = SystemBackend(cmd_runner=_ro_cmd, pty_runner=_pty_ok, sleep_fn=lambda _s: None)
+        self.assertEqual(classify_ostree_transaction(["Upgrade", "--check"]), "readonly")
+        self.assertEqual(classify_ostree_transaction(["RefreshMd"]), "readonly")
+        self.assertEqual(classify_ostree_transaction(["Upgrade"]), "active")
+        ctx = _DummyTaskContext()
+        res = sb_ro.run_system_upgrade(ctx)
+        self.assertTrue(upgrade_called["ok"])
+        self.assertTrue(res["reboot_required"])
+        self.assertEqual(ctx.progress, 1.0)
+
+        # 3. Real active transaction raises localized error without raw English 'System update blocked'
+        set_lang("ar")
+        try:
+            busy_cmd = lambda argv, _t: subprocess.CompletedProcess(
+                argv, 0, stdout=json.dumps({"transaction": ["Upgrade"], "deployments": [{"booted": True}]}), stderr=""
+            )
+            sb_busy = SystemBackend(cmd_runner=busy_cmd, sleep_fn=lambda _s: None)
+            with self.assertRaises(RuntimeError) as exc_cm:
+                sb_busy.run_system_upgrade(_DummyTaskContext())
+            self.assertNotIn("System update blocked", str(exc_cm.exception))
+            self.assertNotIn("sadeem-system", str(exc_cm.exception))
+        finally:
+            set_lang("en")
+
+    def test_v102_ostree_progress_tracker_monotonic_and_pty_cr_lf(self):
+        from utils import run_pty_streaming_command
+
+        set_lang("ar")
+        try:
+            # Verify no legacy "فيرموير" remains in Arabic translations
+            for k, v in TRANSLATIONS["ar"].items():
+                self.assertNotIn("فيرموير", str(v), f"Arabic key {k} still uses فيرموير")
+
+            tracker = OstreeProgressTracker()
+            feed = [
+                "Pulling manifest: ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem:45",
+                "ostree chunks needed: 3",
+                "[1/3] Fetching ostree chunk abc123 (100 MB)",
+                "Receiving objects: 50% (50.0 MB / 100.0 MB) 10.0 MB/s",
+                "[1/3] Fetching ostree chunk abc123 done",
+                "[2/3] Fetching ostree chunk def456 (80 MB)",
+                "[2/3] Fetching ostree chunk def456 done",
+                "[3/3] Fetching ostree chunk ghi789 (20 MB)",
+                "[3/3] Fetching ostree chunk ghi789 done",
+                "Resolving dependencies...",
+                "Resolving dependencies...done",
+                "Checking out packages...",
+                "Checking out packages...done",
+                "Running pre scripts...",
+                "Running pre scripts...done",
+                "Staging deployment...",
+                "Staging deployment...done",
+                'Run "systemctl reboot" to start a reboot',
+            ]
+            fractions: list[float] = []
+            saw_layer_label = False
+            for line in feed:
+                upd = tracker.feed_line(line)
+                if upd is not None:
+                    fractions.append(upd["fraction"])
+                    if "الطبقة" in upd["message"] and "3" in upd["message"]:
+                        saw_layer_label = True
+
+            self.assertTrue(saw_layer_label)
+            self.assertEqual(fractions, sorted(fractions))
+            self.assertGreater(fractions[4], 0.15)
+            self.assertLess(fractions[-2], 1.0)
+            self.assertEqual(fractions[-1], 1.0)
+
+            # Real pseudo-TTY streaming test with \r and \n mixed output
+            seen: list[tuple[str, bool]] = []
+            rc, _out = run_pty_streaming_command(
+                [
+                    sys.executable,
+                    "-c",
+                    'import sys, time; sys.stdout.write("Receiving objects: 25%\\rReceiving objects: 75%\\rResolving dependencies...done\\n"); sys.stdout.flush()',
+                ],
+                on_line=lambda ln, cr: seen.append((ln, cr)),
+            )
+            self.assertEqual(rc, 0)
+            joined = [s for s, _c in seen]
+            self.assertTrue(any("25%" in s for s in joined), seen)
+            self.assertTrue(any("75%" in s for s in joined), seen)
+            self.assertTrue(any("Resolving dependencies...done" in s for s in joined), seen)
+        finally:
+            set_lang("en")
+
+    def test_v102_network_retry_and_atomic_write(self):
         self.assertTrue(is_transient_network_error("error: GetBlob TLS handshake timeout"))
         self.assertFalse(is_transient_network_error("error: package conflict"))
 
@@ -860,13 +1013,13 @@ class TestQueueAndPackaging(unittest.TestCase):
                         spec_txt = sf.read()
                     self.assertIn("*.svg", spec_txt)
                     self.assertIn("*.png", spec_txt)
-                    self.assertIn("1.0.1", spec_txt)
+                    self.assertIn("1.0.2", spec_txt)
                     # Silence unused Gtk import warning
                     self.assertIsNotNone(Gtk)
             finally:
                 httpd.shutdown()
 
-    def test_gtk_widgets_when_display_available(self):
+    def test_gtk_widgets_and_4state_updates_page_when_display_available(self):
         import gi
         gi.require_version("Gtk", "4.0")
         gi.require_version("Adw", "1")
@@ -875,9 +1028,88 @@ class TestQueueAndPackaging(unittest.TestCase):
         if not (Gtk.init_check() and Gdk.Display.get_default() is not None):
             self.skipTest("No graphical display available in headless test environment")
 
+        from ui.updates_page import UpdatesPage
         from ui.widgets import build_app_card
+
         card = build_app_card({"id": "zapfast", "name": "ZapFast", "backend": "github", "verified": True})
         self.assertIsNotNone(card)
+
+        page = UpdatesPage(
+            on_check_apps=lambda: None,
+            on_update_all_apps=lambda: None,
+            on_update_single_app=lambda _u: None,
+            on_check_system=lambda: None,
+            on_update_system=lambda: None,
+            on_cancel_system=lambda: None,
+            on_reboot_now=lambda: None,
+        )
+        # 1. Initial idle state: single Check button, no cancel/progress/reboot
+        self.assertEqual(page.get_system_state(), "idle")
+        self.assertTrue(page._sys_primary_btn.get_visible())
+        self.assertFalse(page._sys_recheck_btn.get_visible())
+        self.assertFalse(page._sys_cancel_btn.get_visible())
+        self.assertFalse(page._sys_progress_box.get_visible())
+        self.assertFalse(page._sys_reboot_btn.get_visible())
+
+        # 2. Available state: primary button becomes Install + small Recheck
+        page.set_system_status(
+            {"guard": "ready", "has_updates": True, "ostree_target_version": "45.99", "changelog": ["Updated kernel"]}
+        )
+        self.assertEqual(page.get_system_state(), "available")
+        self.assertTrue(page._sys_primary_btn.get_visible())
+        self.assertEqual(page._sys_primary_btn.get_label(), t("updates_sys_install_btn"))
+        self.assertTrue(page._sys_recheck_btn.get_visible())
+        self.assertFalse(page._sys_cancel_btn.get_visible())
+
+        # 3. Running state: inline ProgressBar + stage + log expander + Cancel
+        task = QueueTask(
+            task_id="sys_update:sadeem-os-image:1",
+            app_id="sadeem-os-image",
+            title=t("updates_sys_title"),
+            action="sys_update",
+            backend="system",
+            status="running",
+            progress=0.45,
+            message="Downloading layer 2/4 (80 MB)",
+            logs=["Pulling manifest...", "[2/4] Fetching ostree chunk"],
+        )
+        page.sync_task_progress(task)
+        self.assertEqual(page.get_system_state(), "running")
+        self.assertTrue(page._sys_progress_box.get_visible())
+        self.assertTrue(page._sys_cancel_btn.get_visible())
+        self.assertFalse(page._sys_primary_btn.get_visible())
+        self.assertAlmostEqual(page._sys_progress_bar.get_fraction(), 0.45, places=2)
+        self.assertEqual(page._sys_progress_bar.get_text(), "45%")
+        self.assertEqual(page._sys_stage_lbl.get_text(), "Downloading layer 2/4 (80 MB)")
+
+        # 4. Reboot ready state: Reboot Now button shown, check/install/cancel hidden
+        page.set_system_status({"guard": "pending_reboot", "has_updates": False})
+        self.assertEqual(page.get_system_state(), "reboot_ready")
+        self.assertTrue(page._reboot_banner.get_revealed())
+        self.assertTrue(page._sys_reboot_btn.get_visible())
+        self.assertFalse(page._sys_primary_btn.get_visible())
+        self.assertFalse(page._sys_cancel_btn.get_visible())
+        self.assertFalse(page._sys_progress_box.get_visible())
+
+        # Verify Apps card transitions too (idle -> available -> running)
+        self.assertEqual(page.get_apps_state(), "idle")
+        page.set_app_updates([{"id": "org.kde.krita", "name": "Krita", "backend": "flatpak"}])
+        self.assertEqual(page.get_apps_state(), "available")
+        app_task = QueueTask(
+            task_id="update:flatpak-all:1",
+            app_id="flatpak-all",
+            title=t("updates_apps_title"),
+            action="update",
+            backend="flatpak",
+            status="running",
+            progress=0.6,
+            message="Updating Krita...",
+            logs=["Updating org.kde.krita"],
+        )
+        page.sync_task_progress(app_task)
+        self.assertEqual(page.get_apps_state(), "running")
+        self.assertTrue(page._apps_progress_box.get_visible())
+        self.assertTrue(page._apps_cancel_btn.get_visible())
 
 
 if __name__ == "__main__":

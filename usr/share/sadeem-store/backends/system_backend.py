@@ -4,19 +4,293 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import subprocess
+import time
 from typing import Any, Callable, Optional
 
+from i18n import t
 from utils import (
     run_command_with_network_retry,
+    run_pty_streaming_command,
     run_streaming_command,
     wait_for_network_recovery,
 )
 
-_OSTREE_PCT_RE = re.compile(r"(\d{1,3})\s*%")
+_OSTREE_PCT_RE = re.compile(r"(\d{1,3})(?:\.\d+)?\s*%")
+_LAYER_RE = re.compile(
+    r"\[(\d+)\s*/\s*(\d+)\]\s*(?:Fetching\s+(?:ostree\s+chunk|layer)|Downloading(?:\s+\S+)?)(?:\s+(\S+))?(?:\s*\(([^)]+)\))?",
+    re.IGNORECASE,
+)
+_BARE_FETCH_RE = re.compile(r"Fetching\s+(?:ostree\s+chunk|layer)\s+(\S+)(?:\s*\(([^)]+)\))?", re.IGNORECASE)
+_NEED_RE = re.compile(r"(?:layers|chunks|ostree chunks)\s+needed:\s*(\d+)", re.IGNORECASE)
+_RECEIVING_RE = re.compile(r"Receiving\s+(?:objects|delta parts):\s*(\d{1,3})%", re.IGNORECASE)
+_BYTE_RATIO_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(B|kB|KB|KiB|MB|MiB|GB|GiB)\s*/\s*(\d+(?:\.\d+)?)\s*(B|kB|KB|KiB|MB|MiB|GB|GiB)",
+    re.IGNORECASE,
+)
+_SIZE_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(B|kB|KB|KiB|MB|MiB|GB|GiB)\b", re.IGNORECASE)
+_SPEED_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(kB|KB|KiB|MB|MiB|GB|GiB)/s", re.IGNORECASE)
+
+
+def _unit_to_bytes(val_str: str, unit: str) -> int:
+    val = float(val_str)
+    u = unit.lower()
+    if u in ("gib",):
+        return int(val * (1024 ** 3))
+    if u in ("gb",):
+        return int(val * (1000 ** 3))
+    if u in ("mib",):
+        return int(val * (1024 ** 2))
+    if u in ("mb",):
+        return int(val * (1000 ** 2))
+    if u in ("kib",):
+        return int(val * 1024)
+    if u in ("kb",):
+        return int(val * 1000)
+    return int(val)
+
+
+def _to_mbps(val_str: str, unit: str) -> float:
+    b_per_sec = _unit_to_bytes(val_str, unit)
+    return b_per_sec / (1000.0 * 1000.0)
+
+
+def classify_ostree_transaction(tx: Any) -> str:
+    """
+    Classify `rpm-ostree status --json` `transaction` field:
+      - 'none'     -> no active transaction
+      - 'readonly' -> check/metadata refresh (`upgrade --check`, `refresh-md`)
+      - 'active'   -> mutating/blocking transaction
+    """
+    if tx is None or tx == "" or tx == []:
+        return "none"
+    if isinstance(tx, (list, tuple)):
+        tx_text = " ".join(str(x) for x in tx if x is not None).strip().lower()
+    else:
+        tx_text = str(tx).strip().lower()
+    if not tx_text or tx_text == "none":
+        return "none"
+    if any(k in tx_text for k in ("--check", "refresh-md", "refreshmd")):
+        return "readonly"
+    return "active"
+
+
+class OstreeProgressTracker:
+    """Monotonic, stateful live progress & stage translator for `rpm-ostree upgrade` output."""
+
+    def __init__(self) -> None:
+        self.fraction: float = 0.03
+        self.stage: str = "connecting"
+        self.message: str = t("updates_stage_connecting")
+        self.current_layer: int = 0
+        self.total_layers: int = 0
+        self.layer_size_str: str = ""
+        self.last_chunk_hash: str = ""
+        self.downloaded_bytes: int = 0
+        self.total_bytes: int = 0
+        self.speed_mbps: float = 0.0
+
+    def _advance(self, new_frac: float, message: Optional[str] = None) -> dict[str, Any]:
+        self.fraction = max(self.fraction, max(0.0, min(1.0, float(new_frac))))
+        if message:
+            self.message = message
+        return {
+            "fraction": self.fraction,
+            "stage": self.stage,
+            "message": self.message,
+            "current_layer": self.current_layer,
+            "total_layers": self.total_layers,
+            "layer_size": self.layer_size_str,
+            "downloaded_bytes": self.downloaded_bytes,
+            "total_bytes": self.total_bytes,
+            "speed_mbps": self.speed_mbps,
+        }
+
+    def feed_line(self, line: str) -> Optional[dict[str, Any]]:
+        clean = (line or "").strip()
+        if not clean:
+            return None
+        low = clean.lower()
+
+        m_spd = _SPEED_RE.search(clean)
+        if m_spd:
+            self.speed_mbps = _to_mbps(m_spd.group(1), m_spd.group(2))
+
+        m_ratio = _BYTE_RATIO_RE.search(clean)
+        if m_ratio:
+            self.downloaded_bytes = _unit_to_bytes(m_ratio.group(1), m_ratio.group(2))
+            self.total_bytes = _unit_to_bytes(m_ratio.group(3), m_ratio.group(4))
+
+        # Stage 6: Completion
+        if any(
+            k in low
+            for k in (
+                "changes queued for next boot",
+                'run "systemctl reboot"',
+                "systemctl reboot",
+                "upgrade complete",
+                "transaction complete",
+                "no upgrade available",
+                "no updates available",
+            )
+        ):
+            self.stage = "complete"
+            msg = (
+                t("updates_sys_none")
+                if ("no upgrade available" in low or "no updates available" in low)
+                else t("updates_stage_complete")
+            )
+            return self._advance(1.0, msg)
+
+        # Stage 5: Staging deployment
+        if any(k in low for k in ("staging deployment", "writing deployment", "writing objects", "writing ostree commit", "writing rpmdb", "deploying")):
+            self.stage = "staging"
+            is_done = "done" in low or "✔" in clean
+            return self._advance(0.96 if is_done else 0.92, t("updates_stage_staging"))
+
+        # Stage 4: Pre / Post scripts & kernel/initramfs hooks
+        if any(
+            k in low
+            for k in (
+                "running pre",
+                "running post",
+                "running %post",
+                "executing %post",
+                "running posttrans",
+                "akmod",
+                "dracut",
+                "initramfs",
+                "building kernel modules",
+                "regenerating initramfs",
+            )
+        ):
+            self.stage = "scripts"
+            is_done = "done" in low or "✔" in clean
+            return self._advance(0.90 if is_done else 0.86, t("updates_stage_scripts"))
+
+        # Stage 3: Resolving dependencies & Checking out packages/tree
+        if "resolving dependencies" in low:
+            self.stage = "resolving"
+            is_done = "done" in low or "✔" in clean
+            return self._advance(0.77 if is_done else 0.74, t("updates_stage_resolving"))
+
+        is_importing_tree = (
+            "importing" in low
+            and "ostree-image" not in low
+            and "ostree-unverified" not in low
+            and "docker://" not in low
+        )
+        if is_importing_tree or any(
+            k in low
+            for k in (
+                "checking out packages",
+                "checking out tree",
+                "importing rpm-md",
+                "processing packages",
+                "applying ",
+            )
+        ):
+            self.stage = "checking_out"
+            is_done = "done" in low or "✔" in clean
+            return self._advance(0.83 if is_done else 0.79, t("updates_stage_checking_out"))
+
+        # Stage 1: Pulling manifest & metadata
+        if any(k in low for k in ("pulling manifest", "scanning metadata", "updating metadata", "enabled rpm-md")):
+            if self.stage == "connecting":
+                return self._advance(0.06, t("updates_stage_connecting"))
+            return None
+
+        # Stage 2: Layers / chunks / objects download -> 0.10 .. 0.72
+        m_layer = _LAYER_RE.search(clean)
+        m_bare = _BARE_FETCH_RE.search(clean) if not m_layer else None
+        m_need = _NEED_RE.search(clean)
+        m_rec = _RECEIVING_RE.search(clean)
+
+        if m_layer:
+            self.current_layer = max(1, int(m_layer.group(1)))
+            self.total_layers = max(self.current_layer, int(m_layer.group(2)))
+            if m_layer.group(4):
+                self.layer_size_str = m_layer.group(4).strip()
+                sz_m = _SIZE_TOKEN_RE.search(self.layer_size_str)
+                if sz_m and self.total_bytes == 0:
+                    self.total_bytes = _unit_to_bytes(sz_m.group(1), sz_m.group(2))
+        elif m_bare:
+            ch = m_bare.group(1)
+            if ch != self.last_chunk_hash:
+                self.last_chunk_hash = ch
+                self.current_layer += 1
+            if m_bare.group(2):
+                self.layer_size_str = m_bare.group(2).strip()
+        elif m_need:
+            self.total_layers = max(1, int(m_need.group(1)))
+            self.current_layer = max(1, self.current_layer)
+
+        is_dl = (
+            m_layer is not None
+            or m_bare is not None
+            or m_need is not None
+            or m_rec is not None
+            or any(
+                k in low
+                for k in (
+                    "downloading",
+                    "pulling",
+                    "fetching",
+                    "receiving objects",
+                    "receiving delta",
+                    "ostree chunk",
+                    "layers needed",
+                    "chunks needed",
+                )
+            )
+            or (
+                self.stage == "downloading"
+                and ("%" in clean or _BYTE_RATIO_RE.search(clean) is not None)
+            )
+        )
+        if not is_dl:
+            return None
+
+        self.stage = "downloading"
+        k = max(1, self.current_layer)
+        total = self.total_layers
+        m_pct = _OSTREE_PCT_RE.search(clean)
+
+        if total > 0:
+            layer_start = 0.10 + ((k - 1) / total) * 0.62
+            layer_end = 0.10 + (k / total) * 0.62
+            is_done = "done" in low or "✔" in clean
+            if is_done:
+                frac = layer_end
+            elif m_ratio and self.total_bytes > 0:
+                ratio_f = max(0.0, min(1.0, self.downloaded_bytes / self.total_bytes))
+                frac = layer_start + ratio_f * (layer_end - layer_start)
+            elif m_pct:
+                pct_f = max(0.0, min(1.0, int(m_pct.group(1)) / 100.0))
+                frac = layer_start + pct_f * (layer_end - layer_start)
+            else:
+                # Step smoothly inside layer slice on indeterminate chunk ticks
+                step_cap = max(layer_start, layer_end - 0.005)
+                frac = min(step_cap, max(layer_start + 0.01, self.fraction + 0.01))
+            size_part = f" ({self.layer_size_str})" if self.layer_size_str else ""
+            msg = t("updates_stage_fetching_layer", current=k, total=total, size=size_part)
+            return self._advance(frac, msg)
+
+        # Unknown layer count: map object/byte percentage smoothly across 0.10 .. 0.72
+        if m_rec:
+            pct = max(0, min(100, int(m_rec.group(1))))
+            frac = 0.10 + (pct / 100.0) * 0.62
+        elif m_pct:
+            pct = max(0, min(100, int(m_pct.group(1))))
+            frac = 0.10 + (pct / 100.0) * 0.62
+        elif m_ratio and self.total_bytes > 0:
+            ratio_f = max(0.0, min(1.0, self.downloaded_bytes / self.total_bytes))
+            frac = 0.10 + ratio_f * 0.62
+        else:
+            frac = min(0.70, max(0.10, self.fraction + 0.02))
+        return self._advance(frac, t("updates_stage_downloading"))
 
 
 class SystemBackend:
@@ -26,8 +300,14 @@ class SystemBackend:
         self,
         *,
         cmd_runner: Optional[Callable[[list[str], int], subprocess.CompletedProcess[str]]] = None,
+        pty_runner: Optional[
+            Callable[[list[str], Optional[Callable[[str, bool], None]], Any], tuple[int, str]]
+        ] = None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
     ) -> None:
         self._cmd_runner = cmd_runner
+        self._pty_runner = pty_runner
+        self._sleep_fn = sleep_fn or time.sleep
 
     def _run_sync(self, argv: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
         if self._cmd_runner is not None:
@@ -42,7 +322,7 @@ class SystemBackend:
         )
 
     def has_rpm_ostree(self) -> bool:
-        return self._cmd_runner is not None or shutil.which("rpm-ostree") is not None
+        return self._cmd_runner is not None or self._pty_runner is not None or shutil.which("rpm-ostree") is not None
 
     def has_fwupdmgr(self) -> bool:
         return self._cmd_runner is not None or shutil.which("fwupdmgr") is not None
@@ -72,54 +352,38 @@ class SystemBackend:
                     return True
         return False
 
-    def is_sadeem_system_busy(self) -> bool:
-        """Check if sadeem-system or sadeem-flatpak-setup.service is actively running."""
-        try:
-            res = self._run_sync(
-                ["systemctl", "is-active", "sadeem-flatpak-setup.service"],
-                5,
-            )
-            if res.stdout.strip().lower() in ("active", "activating"):
-                return True
-        except Exception:
-            pass
-
-        try:
-            my_pid = os.getpid()
-            res_ps = self._run_sync(["ps", "-eo", "pid,args"], 5)
-            for line in res_ps.stdout.splitlines():
-                parts = line.strip().split(None, 1)
-                if len(parts) < 2 or not parts[0].isdigit():
-                    continue
-                if int(parts[0]) == my_pid:
-                    continue
-                cmd = parts[1]
-                if "sadeem-system" in cmd and "--background-update-check" not in cmd:
-                    # Active sadeem-system GUI/CLI could run conflicting ostree/driver changes
-                    # only block if an rpm-ostree transaction or sadeem-updater is active;
-                    # still expose conflict if sadeem-updater is running.
-                    pass
-                if "/usr/bin/sadeem-updater" in cmd or "/usr/bin/sadeem-flatpak-setup" in cmd:
-                    return True
-        except Exception:
-            pass
-        return False
+    def get_active_transaction_kind(self) -> str:
+        """Inspect `rpm-ostree status --json` transaction state ('none', 'readonly', or 'active')."""
+        data = self.get_ostree_status_json()
+        return classify_ostree_transaction(data.get("transaction"))
 
     def is_rpm_ostree_busy(self) -> bool:
-        """Check if rpm-ostree daemon currently has an active transaction."""
-        data = self.get_ostree_status_json()
-        if data.get("transaction") is not None:
-            return True
-        return False
+        """Return True only when an active mutating `rpm-ostree` transaction is running."""
+        return self.get_active_transaction_kind() == "active"
+
+    def _wait_or_cancel_readonly_transaction(self, max_wait_sec: float = 4.0) -> str:
+        """If only a read-only check/refresh-md transaction is running, wait briefly or cancel it."""
+        kind = self.get_active_transaction_kind()
+        if kind != "readonly":
+            return kind
+        deadline = time.monotonic() + max_wait_sec
+        while time.monotonic() < deadline:
+            self._sleep_fn(0.4)
+            kind = self.get_active_transaction_kind()
+            if kind != "readonly":
+                return kind
+        self.cancel_upgrade()
+        self._sleep_fn(0.3)
+        return self.get_active_transaction_kind()
 
     def check_conflict_guard(self) -> str:
         """
-        Return:
-          'busy'            -> rpm-ostree or sadeem-system/updater transaction active
+        Conflict guard relying strictly on `rpm-ostree status --json`:
+          'busy'            -> active mutating rpm-ostree transaction
           'pending_reboot'  -> staged deployment awaiting reboot
           'ready'           -> safe to run system update
         """
-        if self.is_rpm_ostree_busy() or self.is_sadeem_system_busy():
+        if self.is_rpm_ostree_busy():
             return "busy"
         if self.has_pending_reboot():
             return "pending_reboot"
@@ -138,26 +402,60 @@ class SystemBackend:
         return {"version": "", "origin": "", "digest": ""}
 
     def check_updates(self) -> dict[str, Any]:
-        """Check rpm-ostree image updates and fwupd firmware updates non-destructively."""
+        """Check OCI/rpm-ostree image updates and fwupd firmware updates accurately."""
+        self._wait_or_cancel_readonly_transaction(max_wait_sec=2.5)
         guard = self.check_conflict_guard()
         booted = self.get_booted_info()
         ostree_available = False
+        ostree_target_version = ""
         ostree_changelog: list[str] = []
         firmware_updates: list[dict[str, str]] = []
+        check_error = ""
 
         if self.has_rpm_ostree() and guard == "ready":
             try:
-                res = self._run_sync(["rpm-ostree", "upgrade", "--check"], 45)
-                out = (res.stdout or "") + "\n" + (res.stderr or "")
+                def _run_check(_attempt: int) -> tuple[int, str]:
+                    r = self._run_sync(["rpm-ostree", "upgrade", "--check"], 60)
+                    combined = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+                    return r.returncode, combined
+
+                rc, out = run_command_with_network_retry(
+                    _run_check,
+                    lambda: False,
+                    wait_fn=lambda d: (self._sleep_fn(min(d, 4.0)), True)[1],
+                    backoff_schedule=(2.0, 4.0),
+                )
                 lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
                 low = out.lower()
-                if "no updates available" not in low and res.returncode == 0:
+                no_upd = ("no updates available" in low) or ("no upgrade available" in low)
+                if rc == 0 and not no_upd:
+                    avail_markers = (
+                        "availableupdate",
+                        "upgraded:",
+                        "added:",
+                        "removed:",
+                        "diff:",
+                        "available",
+                        "version:",
+                        "digest:",
+                        "timestamp:",
+                        "commit:",
+                        "new commit",
+                    )
                     for ln in lines:
-                        if any(k in ln.lower() for k in ("upgraded:", "added:", "removed:", "diff:", "available", "version:")):
+                        l_low = ln.lower()
+                        if any(k in l_low for k in avail_markers):
                             ostree_available = True
+                        if l_low.startswith("version:") and not ostree_target_version:
+                            ostree_target_version = ln.split(":", 1)[1].strip()
                         ostree_changelog.append(ln)
-            except Exception:
-                pass
+                    # If OCI check succeeded cleanly with output that wasn't "no updates", mark available
+                    if lines and not ostree_available:
+                        ostree_available = True
+                elif rc != 0 and not no_upd:
+                    check_error = lines[-1] if lines else f"rpm-ostree check exited ({rc})"
+            except Exception as exc:
+                check_error = str(exc)
 
         if self.has_fwupdmgr():
             try:
@@ -182,35 +480,60 @@ class SystemBackend:
             "guard": guard,
             "booted": booted,
             "ostree_available": ostree_available,
+            "ostree_target_version": ostree_target_version,
             "changelog": ostree_changelog[:60],
             "firmware_updates": firmware_updates,
             "has_updates": ostree_available or bool(firmware_updates),
+            "check_error": check_error,
+            "checked": True,
         }
 
     def run_system_upgrade(self, task_ctx: Any) -> dict[str, Any]:
-        """Execute `rpm-ostree upgrade` directly (without pkexec; relies on 49-sadeem-updater.rules)."""
+        """Execute `rpm-ostree upgrade` via PTY for live \\r/\\n progress (no pkexec)."""
+        self._wait_or_cancel_readonly_transaction(max_wait_sec=4.0)
         guard = self.check_conflict_guard()
         if guard == "busy":
-            raise RuntimeError("System update blocked: another rpm-ostree or sadeem-system transaction is active")
+            raise RuntimeError(t("updates_sys_busy_conflict"))
         if guard == "pending_reboot":
-            return {"ok": True, "reboot_required": True, "message": "Pending reboot already staged"}
+            return {"ok": True, "reboot_required": True, "message": t("updates_sys_pending_reboot")}
+
+        tracker = OstreeProgressTracker()
+        task_ctx.set_progress(tracker.fraction, message=tracker.message)
+        last_cr_logged = {"text": ""}
+
+        def _on_pty_line(line: str, is_cr: bool) -> None:
+            clean = (line or "").strip()
+            if not clean:
+                return
+            upd = tracker.feed_line(clean)
+            if upd is not None:
+                task_ctx.set_progress(
+                    upd["fraction"],
+                    speed_mbps=upd["speed_mbps"] if upd["speed_mbps"] > 0 else None,
+                    downloaded_bytes=upd["downloaded_bytes"] if upd["downloaded_bytes"] > 0 else None,
+                    total_bytes=upd["total_bytes"] if upd["total_bytes"] > 0 else None,
+                    message=upd["message"],
+                )
+            if not is_cr:
+                last_cr_logged["text"] = ""
+                task_ctx.log(clean)
+            elif clean != last_cr_logged["text"] and (
+                tracker.stage != "downloading" or "%" not in clean
+            ):
+                last_cr_logged["text"] = clean
+                task_ctx.log(clean)
 
         def _run_once(_attempt: int) -> tuple[int, str]:
-            def _on_line(line: str) -> None:
-                task_ctx.log(line)
-                m = _OSTREE_PCT_RE.search(line)
-                if m:
-                    pct = max(0, min(100, int(m.group(1))))
-                    task_ctx.set_progress(pct / 100.0)
-
-            return run_streaming_command(
+            if self._pty_runner is not None:
+                return self._pty_runner(["rpm-ostree", "upgrade"], _on_pty_line, task_ctx.cancel_event)
+            return run_pty_streaming_command(
                 ["rpm-ostree", "upgrade"],
-                on_line=_on_line,
+                on_line=_on_pty_line,
                 cancel_event=task_ctx.cancel_event,
             )
 
         def _on_retry(attempt: int, max_attempts: int, delay: float) -> None:
-            task_ctx.set_status("retrying", f"Retry {attempt}/{max_attempts} ({delay:.0f}s)")
+            task_ctx.set_status("retrying", f"{t('queue_status_retrying')} ({attempt}/{max_attempts})")
             task_ctx.log(f"[network] rpm-ostree interrupted; waiting {delay:.0f}s ({attempt}/{max_attempts})...")
 
         def _wait(delay: float) -> bool:
@@ -228,14 +551,16 @@ class SystemBackend:
         )
         if task_ctx.is_cancelled():
             self.cancel_upgrade()
-            raise RuntimeError("System upgrade cancelled")
+            raise RuntimeError(t("updates_sys_cancelled"))
         if rc != 0:
-            raise RuntimeError(f"rpm-ostree upgrade failed ({rc}): {out.splitlines()[-1] if out else ''}")
+            err_tail = out.splitlines()[-1].strip() if out.strip() else f"exit {rc}"
+            raise RuntimeError(t("updates_sys_failed", detail=err_tail))
 
         reboot_needed = self.has_pending_reboot() or ("changes queued for next boot" in out.lower())
 
         if self.has_fwupdmgr() and not task_ctx.is_cancelled():
-            task_ctx.log("Checking device firmware updates (fwupdmgr)...")
+            task_ctx.set_progress(max(tracker.fraction, 0.97), message=t("updates_stage_firmware"))
+            task_ctx.log(t("updates_stage_firmware"))
             rc_fw, out_fw = run_streaming_command(
                 ["fwupdmgr", "update", "-y", "--no-reboot-check"],
                 on_line=task_ctx.log,
@@ -244,7 +569,9 @@ class SystemBackend:
             if rc_fw == 0 and "successfully installed" in out_fw.lower():
                 reboot_needed = True
 
-        return {"ok": True, "reboot_required": reboot_needed}
+        done_msg = t("updates_stage_complete") if reboot_needed else t("updates_sys_none")
+        task_ctx.set_progress(1.0, message=done_msg)
+        return {"ok": True, "reboot_required": reboot_needed, "message": done_msg}
 
     def cancel_upgrade(self) -> bool:
         """Cancel active rpm-ostree transaction directly without pkexec."""
