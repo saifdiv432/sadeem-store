@@ -1,5 +1,5 @@
 Name:           sadeem-store
-Version:        %{?pkg_version}%{!?pkg_version:1.0.3}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.4}
 Release:        1
 Summary:        Sadeem Store — Modern Software Center for Sadeem OS (GTK4 + Libadwaita)
 License:        GPL-3.0-or-later
@@ -15,6 +15,7 @@ Requires:       flatpak
 Requires:       pciutils
 Requires:       usbutils
 Requires:       rpm-ostree
+Requires:       skopeo
 Requires:       fwupd
 Requires:       distrobox
 Requires:       hicolor-icon-theme
@@ -72,6 +73,10 @@ gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 %{_prefix}/lib/systemd/user/timers.target.wants/sadeem-store-check.timer
 
 %changelog
+* Fri Dec 04 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.4-1
+- Detect OCI image updates accurately via `skopeo inspect --no-tags` comparing remote Digest against booted and staged digests (with rpm-ostree upgrade --check fallback) and add `Requires: skopeo`
+- Implement lazy page loading and shared ThreadPoolExecutor background dispatching across Store pages for instant zero-freeze navigation
+
 * Fri Dec 04 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.3-1
 - Polish UI: remove sidebar subtitle, set flat header download button, drop colored top page icon badges, full-width carousel banner with inner overlay arrows, standard Libadwaita .card tiles, neutral active category chips, and immediate installed Flatpak filtering in Explore picks
 - Migrate Polkit 49-sadeem-updater.rules and systemd user timer (sadeem-store-check.timer) to sadeem-store

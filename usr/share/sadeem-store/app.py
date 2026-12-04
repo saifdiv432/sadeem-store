@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
@@ -147,6 +148,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self.distrobox = DistroboxBackend(self.db)
         self.drivers = DriversBackend()
         self.system = SystemBackend()
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sadeem-store")
         self.queue_mgr = QueueManager(ui_dispatch=GLib.idle_add)
         self.queue_mgr.add_listener(self._on_queue_changed)
 
@@ -155,6 +157,11 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._installed_distrobox: dict[str, dict[str, Any]] = {}
         self._app_updates: list[dict[str, Any]] = []
         self._sys_status: dict[str, Any] = {}
+        self._built_pages: dict[str, Gtk.Widget] = {}
+        self._page_factories: dict[str, Callable[[], Gtk.Widget]] = {}
+        self._drivers_scanned = False
+        self._checking_apps = False
+        self._checking_sys = False
         self._source_filter = "all"  # all | flatpak | github | distrobox | system
         self._verified_only = False
         self._active_nav = "explore"
@@ -169,8 +176,36 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._setup_shortcuts()
         self.connect("close-request", self._on_close_request)
 
-        self._refresh_all_views()
+        self._refresh_views_async()
         self._bootstrap_async()
+
+    def _submit_bg(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        if self._closing:
+            return
+        try:
+            self._executor.submit(fn, *args, **kwargs)
+        except RuntimeError:
+            pass
+
+    @property
+    def _sadeem_page(self) -> SadeemAppsPage:
+        return self._ensure_page("sadeem")  # type: ignore[return-value]
+
+    @property
+    def _categories_page(self) -> CategoriesPage:
+        return self._ensure_page("categories")  # type: ignore[return-value]
+
+    @property
+    def _installed_page(self) -> InstalledPage:
+        return self._ensure_page("installed")  # type: ignore[return-value]
+
+    @property
+    def _updates_page(self) -> UpdatesPage:
+        return self._ensure_page("updates")  # type: ignore[return-value]
+
+    @property
+    def _drivers_page(self) -> DriversPage:
+        return self._ensure_page("drivers")  # type: ignore[return-value]
 
     def _apply_direction(self) -> None:
         direction = Gtk.TextDirection.RTL if is_rtl() else Gtk.TextDirection.LTR
@@ -285,43 +320,44 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             on_open_app=self.open_app_details,
             on_select_category=self._jump_to_category,
         )
-        self._sadeem_page = SadeemAppsPage(on_open_app=self.open_app_details)
-        self._categories_page = CategoriesPage(
-            on_open_app=self.open_app_details,
-            on_refresh_requested=self._refresh_categories_page,
-            on_category_changed=self._sync_category_async,
-        )
-        self._installed_page = InstalledPage(
-            on_open_app=self.open_app_details,
-            on_launch_app=self.launch_app,
-            on_show_permissions=lambda a: self.open_app_details(a, initial_tab="permissions"),
-            on_uninstall_app=self.prompt_uninstall_app,
-            on_open_settings=self.open_app_settings,
-        )
-        self._updates_page = UpdatesPage(
-            on_check_apps=self.check_app_updates_async,
-            on_update_all_apps=self.update_all_apps,
-            on_update_single_app=self.update_single_app,
-            on_check_system=self.check_system_updates_async,
-            on_update_system=self.start_system_update,
-            on_cancel_system=self.cancel_system_update,
-            on_cancel_apps=self.cancel_app_updates,
-            on_reboot_now=self.prompt_reboot,
-            on_cleanup_flatpak=self._cleanup_unused_flatpaks,
-        )
-        self._drivers_page = DriversPage(
-            drivers_backend=self.drivers,
-            queue_mgr=self.queue_mgr,
-            on_reboot_prompt=self.prompt_reboot,
-            on_toast=self._show_toast,
-        )
-
+        self._built_pages["explore"] = self._explore_page
         self._page_stack.add_named(self._explore_page, "explore")
-        self._page_stack.add_named(self._sadeem_page, "sadeem")
-        self._page_stack.add_named(self._categories_page, "categories")
-        self._page_stack.add_named(self._installed_page, "installed")
-        self._page_stack.add_named(self._updates_page, "updates")
-        self._page_stack.add_named(self._drivers_page, "drivers")
+
+        self._page_factories = {
+            "explore": lambda: self._explore_page,
+            "sadeem": lambda: SadeemAppsPage(on_open_app=self.open_app_details),
+            "categories": lambda: CategoriesPage(
+                on_open_app=self.open_app_details,
+                on_refresh_requested=self._refresh_categories_async,
+                on_category_changed=self._sync_category_async,
+            ),
+            "installed": lambda: InstalledPage(
+                on_open_app=self.open_app_details,
+                on_launch_app=self.launch_app,
+                on_show_permissions=lambda a: self.open_app_details(a, initial_tab="permissions"),
+                on_uninstall_app=self.prompt_uninstall_app,
+                on_open_settings=self.open_app_settings,
+            ),
+            "updates": lambda: UpdatesPage(
+                on_check_apps=self.check_app_updates_async,
+                on_update_all_apps=self.update_all_apps,
+                on_update_single_app=self.update_single_app,
+                on_check_system=self.check_system_updates_async,
+                on_update_system=self.start_system_update,
+                on_cancel_system=self.cancel_system_update,
+                on_cancel_apps=self.cancel_app_updates,
+                on_reboot_now=self.prompt_reboot,
+                on_cleanup_flatpak=self._cleanup_unused_flatpaks,
+            ),
+            "drivers": lambda: DriversPage(
+                drivers_backend=self.drivers,
+                queue_mgr=self.queue_mgr,
+                on_reboot_prompt=self.prompt_reboot,
+                on_toast=self._show_toast,
+                auto_scan=False,
+                executor=self._executor,
+            ),
+        }
 
         browse_toolbar.set_content(self._page_stack)
         self._browse_nav_page = Adw.NavigationPage(title=t("app_title"), child=browse_toolbar)
@@ -414,6 +450,18 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._sidebar_list.select_row(self._nav_rows["explore"])
         self._search_entry.grab_focus()
 
+    def _ensure_page(self, nav_id: str) -> Gtk.Widget:
+        """Lazily build secondary pages only on first access (0ms startup & instant switching)."""
+        norm = str(nav_id or "explore").strip().lower()
+        if norm not in self._page_factories:
+            norm = "explore"
+        if norm in self._built_pages:
+            return self._built_pages[norm]
+        widget = self._page_factories[norm]()
+        self._built_pages[norm] = widget
+        self._page_stack.add_named(widget, norm)
+        return widget
+
     def set_active_tab(self, tab_name: str) -> None:
         """Select a main navigation tab cleanly."""
         norm = str(tab_name or "").strip().lower()
@@ -425,14 +473,11 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         if self._sidebar_list.get_selected_row() is not row:
             self._sidebar_list.select_row(row)
         else:
-            self._active_nav = norm
-            self._page_stack.set_visible_child_name(norm)
+            self._activate_nav(norm)
 
-    def _on_nav_selected(self, _lb: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]) -> None:
-        if row is None:
-            return
-        nav_id = getattr(row, "_nav_id", "explore")
+    def _activate_nav(self, nav_id: str) -> None:
         self._active_nav = nav_id
+        self._ensure_page(nav_id)
         if self._nav_view.get_visible_page() != self._browse_nav_page:
             self._nav_view.pop_to_page(self._browse_nav_page)
         self._page_stack.set_visible_child_name(nav_id)
@@ -441,6 +486,19 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             self.check_system_updates_async()
         elif nav_id == "installed":
             self._refresh_installed_async()
+        elif nav_id == "sadeem":
+            self._refresh_sadeem_async()
+        elif nav_id == "categories":
+            self._refresh_categories_async()
+        elif nav_id == "drivers" and not self._drivers_scanned:
+            self._drivers_scanned = True
+            self._drivers_page.scan_async()
+
+    def _on_nav_selected(self, _lb: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]) -> None:
+        if row is None:
+            return
+        nav_id = getattr(row, "_nav_id", "explore")
+        self._activate_nav(nav_id)
 
     def _jump_to_category(self, category: str) -> None:
         self._sidebar_list.select_row(self._nav_rows["categories"])
@@ -449,9 +507,9 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
     def _sync_category_async(self, category: str) -> None:
         def _worker() -> None:
             self.flatpak.sync_category_from_api(category, limit=30)
-            GLib.idle_add(self._refresh_categories_page)
+            self._refresh_categories_async()
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._submit_bg(_worker)
 
     def _on_search_changed(self, _entry: Gtk.SearchEntry) -> None:
         if self._search_timer_id is not None:
@@ -474,44 +532,56 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._page_stack.set_visible_child_name("explore")
         self._sidebar_list.select_row(self._nav_rows["explore"])
 
-        local_hits = self.db.search_apps(
-            q,
-            backend=self._source_filter,
-            verified_only=self._verified_only,
-            limit=60,
-        )
-        self._explore_page.show_search_results(
-            q,
-            local_hits,
-            self._all_installed_ids(),
-            self._all_update_ids(),
-        )
+        src_filter = self._source_filter
+        ver_only = self._verified_only
 
-        if self._source_filter in ("all", "flatpak") and len(q) >= 2:
-            def _remote_worker(query_str: str = q) -> None:
+        def _search_worker(query_str: str = q) -> None:
+            local_hits = self.db.search_apps(
+                query_str,
+                backend=src_filter,
+                verified_only=ver_only,
+                limit=60,
+            )
+            inst_ids = self._all_installed_ids()
+            upd_ids = self._all_update_ids()
+
+            def _apply_local() -> bool:
+                if (self._search_entry.get_text() or "").strip() == query_str and not self._closing:
+                    self._explore_page.show_search_results(
+                        query_str,
+                        local_hits,
+                        inst_ids,
+                        upd_ids,
+                    )
+                return False
+
+            GLib.idle_add(_apply_local)
+
+            if src_filter in ("all", "flatpak") and len(query_str) >= 2:
                 remote = self.flatpak.search_remote(query_str, limit=20)
-                if not remote:
+                if not remote or self._closing:
                     return
                 merged = self.db.search_apps(
                     query_str,
-                    backend=self._source_filter,
-                    verified_only=self._verified_only,
+                    backend=src_filter,
+                    verified_only=ver_only,
                     limit=60,
                 )
+                inst_ids_after = self._all_installed_ids()
 
                 def _update_ui() -> bool:
-                    if (self._search_entry.get_text() or "").strip() == query_str:
+                    if (self._search_entry.get_text() or "").strip() == query_str and not self._closing:
                         self._explore_page.show_search_results(
                             query_str,
                             merged,
-                            self._all_installed_ids(),
-                            self._all_update_ids(),
+                            inst_ids_after,
+                            upd_ids,
                         )
                     return False
 
                 GLib.idle_add(_update_ui)
 
-            threading.Thread(target=_remote_worker, daemon=True).start()
+        self._submit_bg(_search_worker)
 
     def _all_installed_ids(self) -> set[str]:
         ids = (
@@ -569,7 +639,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             except Exception:
                 pass
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._submit_bg(_worker)
 
     def _refresh_installed_async(self) -> None:
         def _worker() -> None:
@@ -577,76 +647,47 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             self._installed_github = self.github.list_installed()
             self._installed_distrobox = self.distrobox.list_installed()
             if not self._closing:
-                GLib.idle_add(self._refresh_all_views)
+                self._refresh_views_async()
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._submit_bg(_worker)
 
-    def _refresh_all_views(self) -> None:
-        inst_ids = self._all_installed_ids()
-        upd_ids = self._all_update_ids()
+    def _refresh_sadeem_async(self) -> None:
+        def _worker() -> None:
+            apps = self.db.list_apps(backend="system", limit=40)
+            if not self._closing:
+                GLib.idle_add(lambda a=apps: (self._sadeem_page.populate(a), False)[1] if "sadeem" in self._built_pages else False)
 
-        q = (self._search_entry.get_text() or "").strip()
-        if not q:
-            slide_ids = self.catalog.get("carousel_featured_ids") or [
-                "com.obsproject.Studio",
-                "org.blender.Blender",
-                "org.kde.krita",
-                "org.localsend.localsend_app",
-                "md.obsidian.Obsidian",
-                "davinci-resolve",
-            ]
-            slides: list[dict[str, Any]] = []
-            for sid in slide_ids:
-                app_doc = self.db.get_app(str(sid))
-                if app_doc:
-                    slides.append(app_doc)
+        self._submit_bg(_worker)
 
-            picks = self.db.list_apps(
-                backend=self._source_filter,
-                verified_only=self._verified_only,
-                sadeem_pick_only=True,
-                limit=20,
+    def _refresh_categories_async(self) -> None:
+        if "categories" not in self._built_pages:
+            return
+        selected_cat = self._categories_page.selected_category
+        src_filter = self._source_filter
+        ver_only = self._verified_only
+
+        def _worker() -> None:
+            apps = self.db.list_apps(
+                backend=src_filter,
+                category=selected_cat,
+                verified_only=ver_only,
+                limit=120,
             )
-            popular = self.db.list_apps(
-                backend=self._source_filter,
-                verified_only=self._verified_only,
-                popular_only=True,
-                limit=24,
-            )
-            if not popular:
-                popular = self.db.list_apps(
-                    backend="flatpak" if self._source_filter == "all" else self._source_filter,
-                    verified_only=self._verified_only,
-                    limit=24,
+            inst_ids = self._all_installed_ids()
+            upd_ids = self._all_update_ids()
+            if not self._closing:
+                GLib.idle_add(
+                    lambda a=apps, i=inst_ids, u=upd_ids: (
+                        self._categories_page.populate(a, i, u),
+                        False,
+                    )[1]
+                    if "categories" in self._built_pages
+                    else False
                 )
-            self._explore_page.populate_home(
-                featured_slides=slides,
-                picks=picks,
-                popular=popular,
-                installed_ids=inst_ids,
-                update_ids=upd_ids,
-            )
 
-        sadeem_apps = self.db.list_apps(backend="system", limit=40)
-        self._sadeem_page.populate(sadeem_apps)
-        self._refresh_categories_page()
-        self._refresh_installed_page()
+        self._submit_bg(_worker)
 
-        if self._current_detail_app is not None and self._nav_view.get_visible_page() == self._details_page:
-            aid = str(self._current_detail_app.get("id", ""))
-            fresh = self.db.get_app(aid) or self._current_detail_app
-            self._populate_details_state(fresh)
-
-    def _refresh_categories_page(self) -> None:
-        apps = self.db.list_apps(
-            backend=self._source_filter,
-            category=self._categories_page.selected_category,
-            verified_only=self._verified_only,
-            limit=120,
-        )
-        self._categories_page.populate(apps, self._all_installed_ids(), self._all_update_ids())
-
-    def _refresh_installed_page(self) -> None:
+    def _build_installed_merged_list(self) -> list[dict[str, Any]]:
         merged: list[dict[str, Any]] = []
         seen: set[str] = set()
 
@@ -684,7 +725,94 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 merged.append(dict(app))
                 seen.add(str(app["id"]))
 
-        self._installed_page.populate(merged)
+        return merged
+
+    def _refresh_views_async(self) -> None:
+        src_filter = self._source_filter
+        ver_only = self._verified_only
+        built = set(self._built_pages.keys())
+
+        def _worker() -> None:
+            inst_ids = self._all_installed_ids()
+            upd_ids = self._all_update_ids()
+
+            slide_ids = self.catalog.get("carousel_featured_ids") or [
+                "com.obsproject.Studio",
+                "org.blender.Blender",
+                "org.kde.krita",
+                "org.localsend.localsend_app",
+                "md.obsidian.Obsidian",
+                "davinci-resolve",
+            ]
+            slides = [d for sid in slide_ids if (d := self.db.get_app(str(sid)))]
+            picks = self.db.list_apps(
+                backend=src_filter,
+                verified_only=ver_only,
+                sadeem_pick_only=True,
+                limit=20,
+            )
+            popular = self.db.list_apps(
+                backend=src_filter,
+                verified_only=ver_only,
+                popular_only=True,
+                limit=24,
+            )
+            if not popular:
+                popular = self.db.list_apps(
+                    backend="flatpak" if src_filter == "all" else src_filter,
+                    verified_only=ver_only,
+                    limit=24,
+                )
+
+            sadeem_apps = self.db.list_apps(backend="system", limit=40) if "sadeem" in built else []
+            installed_merged = self._build_installed_merged_list() if "installed" in built else []
+
+            def _apply() -> bool:
+                if self._closing:
+                    return False
+                if not (self._search_entry.get_text() or "").strip():
+                    self._explore_page.populate_home(
+                        featured_slides=slides,
+                        picks=picks,
+                        popular=popular,
+                        installed_ids=inst_ids,
+                        update_ids=upd_ids,
+                    )
+                if "sadeem" in self._built_pages and sadeem_apps:
+                    self._sadeem_page.populate(sadeem_apps)
+                if "categories" in self._built_pages:
+                    self._refresh_categories_async()
+                if "installed" in self._built_pages and installed_merged:
+                    self._installed_page.populate(installed_merged)
+                if self._current_detail_app is not None and self._nav_view.get_visible_page() == self._details_page:
+                    aid = str(self._current_detail_app.get("id", ""))
+                    fresh = self.db.get_app(aid) or self._current_detail_app
+                    self._populate_details_state(fresh)
+                return False
+
+            GLib.idle_add(_apply)
+
+        self._submit_bg(_worker)
+
+    def _refresh_all_views(self) -> None:
+        self._refresh_views_async()
+
+    def _refresh_categories_page(self) -> None:
+        self._refresh_categories_async()
+
+    def _refresh_installed_page(self) -> None:
+        if "installed" not in self._built_pages:
+            return
+        self._submit_bg(
+            lambda: (
+                m := self._build_installed_merged_list(),
+                GLib.idle_add(
+                    lambda data=m: (self._installed_page.populate(data), False)[1]
+                    if "installed" in self._built_pages
+                    else False
+                ),
+            )
+        )
 
     def _populate_details_state(self, app: dict[str, Any], initial_tab: str = "overview") -> None:
         aid = str(app.get("id", ""))
@@ -1014,42 +1142,60 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             self._show_toast(t("toast_launch_failed", name=name))
 
     def check_app_updates_async(self) -> None:
-        GLib.idle_add(lambda: (self._updates_page.set_app_checking(True), False)[1])
+        if self._checking_apps:
+            return
+        self._checking_apps = True
+        if "updates" in self._built_pages:
+            self._updates_page.set_app_checking(True)
 
         def _worker() -> None:
-            fp_upds = self.flatpak.list_updates()
-            gh_upds = self.github.check_updates(self.catalog_items)
-            self._app_updates = fp_upds + gh_upds
-            apps_active = any(
-                tk.action == "update" and tk.status in ("queued", "running", "retrying")
-                for tk in self.queue_mgr.list_tasks()
-            )
-            GLib.idle_add(
-                lambda: (
-                    self._updates_page.set_app_checking(False),
-                    self._updates_page.set_app_updates(self._app_updates, apps_active),
-                    False,
-                )[-1]
-            )
-            GLib.idle_add(self._refresh_all_views)
+            try:
+                fp_upds = self.flatpak.list_updates()
+                gh_upds = self.github.check_updates(self.catalog_items)
+                self._app_updates = fp_upds + gh_upds
+                apps_active = any(
+                    tk.action == "update" and tk.status in ("queued", "running", "retrying")
+                    for tk in self.queue_mgr.list_tasks()
+                )
+            finally:
+                self._checking_apps = False
+            if not self._closing:
+                GLib.idle_add(
+                    lambda: (
+                        (self._updates_page.set_app_checking(False), self._updates_page.set_app_updates(self._app_updates, apps_active))
+                        if "updates" in self._built_pages
+                        else None,
+                        False,
+                    )[-1]
+                )
+                self._refresh_views_async()
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._submit_bg(_worker)
 
     def check_system_updates_async(self) -> None:
-        GLib.idle_add(lambda: (self._updates_page.set_system_checking(True), False)[1])
+        if self._checking_sys:
+            return
+        self._checking_sys = True
+        if "updates" in self._built_pages:
+            self._updates_page.set_system_checking(True)
 
         def _worker() -> None:
-            self._sys_status = self.system.check_updates()
-            active = self.queue_mgr.has_active_app("sadeem-os-image")
-            GLib.idle_add(
-                lambda: (
-                    self._updates_page.set_system_checking(False),
-                    self._updates_page.set_system_status(self._sys_status, active),
-                    False,
-                )[-1]
-            )
+            try:
+                self._sys_status = self.system.check_updates()
+                active = self.queue_mgr.has_active_app("sadeem-os-image")
+            finally:
+                self._checking_sys = False
+            if not self._closing:
+                GLib.idle_add(
+                    lambda: (
+                        (self._updates_page.set_system_checking(False), self._updates_page.set_system_status(self._sys_status, active))
+                        if "updates" in self._built_pages
+                        else None,
+                        False,
+                    )[-1]
+                )
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._submit_bg(_worker)
 
     def start_system_update(self) -> None:
         def _done(task: QueueTask) -> None:
@@ -1112,10 +1258,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             self._installed_flatpaks = self.flatpak.list_installed()
             self._installed_github = self.github.list_installed()
             self._installed_distrobox = self.distrobox.list_installed()
-            GLib.idle_add(self._refresh_all_views)
+            self._refresh_views_async()
             GLib.idle_add(lambda: (self._show_toast(t("toast_cache_refreshed")), False)[1])
 
-        threading.Thread(target=_worker, daemon=True).start()
+        self._submit_bg(_worker)
 
     def _show_sources_dialog(self) -> None:
         toolbar = Adw.ToolbarView()
@@ -1158,7 +1304,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             dlg = Adw.AboutDialog(
                 application_name=t("app_title"),
                 application_icon="org.sadeem.Store",
-                version="1.0.3",
+                version="1.0.4",
                 developer_name="Sadeem OS",
                 license_type=Gtk.License.GPL_3_0,
                 comments=t("about_comments"),
@@ -1170,7 +1316,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 transient_for=self,
                 application_name=t("app_title"),
                 application_icon="org.sadeem.Store",
-                version="1.0.3",
+                version="1.0.4",
                 developer_name="Sadeem OS",
                 license_type=Gtk.License.GPL_3_0,
                 comments=t("about_comments"),
@@ -1182,7 +1328,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         count = self.queue_mgr.active_count()
         self._queue_badge.set_text(str(count))
         self._queue_badge.set_visible(count > 0)
-        if task is not None and hasattr(self, "_updates_page"):
+        if task is not None and "updates" in self._built_pages:
             self._updates_page.sync_task_progress(task)
 
     def _show_toast(self, text: str) -> None:
@@ -1191,6 +1337,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
     def _on_close_request(self, *_args: Any) -> bool:
         self._closing = True
         self._explore_page.stop_carousel_timer()
+        self._executor.shutdown(wait=False, cancel_futures=True)
         self.queue_mgr.shutdown()
         self.db.close()
         return False
@@ -1231,6 +1378,16 @@ class SadeemStoreApp(Adw.Application):
             self._pending_tab = tab
         self.activate()
         return 0
+
+    def do_shutdown(self) -> None:
+        for win in list(self.get_windows()):
+            executor = getattr(win, "_executor", None)
+            if executor is not None:
+                try:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+        super().do_shutdown()
 
 
 def main(argv: Optional[list[str]] = None) -> int:

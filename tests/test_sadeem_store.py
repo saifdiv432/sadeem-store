@@ -1013,7 +1013,8 @@ class TestQueueAndPackaging(unittest.TestCase):
                         spec_txt = sf.read()
                     self.assertIn("*.svg", spec_txt)
                     self.assertIn("*.png", spec_txt)
-                    self.assertIn("1.0.3", spec_txt)
+                    self.assertIn("1.0.4", spec_txt)
+                    self.assertIn("Requires:       skopeo", spec_txt)
                     self.assertIn("49-sadeem-updater.rules", spec_txt)
                     self.assertIn("sadeem-store-check.timer", spec_txt)
                     # Silence unused Gtk import warning
@@ -1214,6 +1215,116 @@ class TestQueueAndPackaging(unittest.TestCase):
         self.assertEqual(page.get_apps_state(), "running")
         self.assertTrue(page._apps_progress_box.get_visible())
         self.assertTrue(page._apps_cancel_btn.get_visible())
+
+        # Verify lazy page loading in SadeemStoreWindow (only Explore built upfront)
+        from app import SadeemStoreWindow
+        from gi.repository import Adw, Gio
+        Adw.init()
+        app_inst = Adw.Application(application_id="org.sadeem.Store.LazyTest", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        app_inst.register(None)
+        win = SadeemStoreWindow(app_inst)
+        try:
+            self.assertEqual(list(win._built_pages.keys()), ["explore"])
+            self.assertNotIn("updates", win._built_pages)
+            self.assertNotIn("drivers", win._built_pages)
+            win._activate_nav("updates")
+            self.assertIn("updates", win._built_pages)
+            self.assertNotIn("drivers", win._built_pages)
+        finally:
+            win._on_close_request()
+            win.destroy()
+
+    def test_v104_skopeo_oci_digest_check_and_fallback(self):
+        # 1. OCI remote Digest differs from booted digest -> ostree_available=True with Labels/Created metadata
+        booted_status = json.dumps(
+            {
+                "transaction": None,
+                "deployments": [
+                    {
+                        "booted": True,
+                        "staged": False,
+                        "version": "45.20261203.0",
+                        "container-image-reference": "ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem:45",
+                        "container-image-reference-digest": "sha256:old111",
+                    }
+                ],
+            }
+        )
+        remote_inspect_new = json.dumps(
+            {
+                "Name": "ghcr.io/saifdiv432/sadeem",
+                "Digest": "sha256:new222",
+                "Created": "2026-12-04T05:10:00Z",
+                "Labels": {
+                    "org.opencontainers.image.version": "45.20261204.0",
+                    "ostree.linux": "7.3.6-300.fc45.x86_64",
+                },
+            }
+        )
+        seen_cmds: list[list[str]] = []
+
+        def _oci_new_runner(argv, _timeout):
+            seen_cmds.append(argv)
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=booted_status, stderr="")
+            if argv[:3] == ["skopeo", "inspect", "--no-tags"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=remote_inspect_new, stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb_new = SystemBackend(cmd_runner=_oci_new_runner, sleep_fn=lambda _s: None)
+        res_new = sb_new.check_updates()
+        self.assertTrue(res_new["ostree_available"])
+        self.assertTrue(res_new["has_updates"])
+        self.assertIn("45.20261204.0", res_new["ostree_target_version"])
+        self.assertIn("2026-12-04", res_new["ostree_target_version"])
+        self.assertIn(["skopeo", "inspect", "--no-tags", "docker://ghcr.io/saifdiv432/sadeem:45"], seen_cmds)
+        self.assertNotIn(["rpm-ostree", "upgrade", "--check"], seen_cmds)
+
+        # 2. Matching booted digest -> ostree_available=False
+        remote_inspect_same = json.dumps({"Digest": "sha256:old111", "Created": "2026-12-03T01:00:00Z", "Labels": {}})
+        sb_same = SystemBackend(
+            cmd_runner=lambda argv, _t: subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=(booted_status if argv[:2] == ["rpm-ostree", "status"] else remote_inspect_same if argv[0] == "skopeo" else ""),
+                stderr="",
+            ),
+            sleep_fn=lambda _s: None,
+        )
+        res_same = sb_same.check_updates()
+        self.assertFalse(res_same["ostree_available"])
+
+        # 3. Matching staged deployment digest -> _check_ostree_image_update returns available=False
+        staged_status = json.loads(booted_status)
+        staged_status["deployments"].insert(
+            0,
+            {
+                "booted": False,
+                "staged": True,
+                "version": "45.20261204.0",
+                "container-image-reference": "ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem:45",
+                "container-image-reference-digest": "sha256:new222",
+            },
+        )
+        res_staged = sb_new._check_ostree_image_update(status_data=staged_status)
+        self.assertFalse(res_staged["available"])
+
+        # 4. Non-OCI or skopeo missing falls back to rpm-ostree upgrade --check
+        non_oci_status = json.dumps({"transaction": None, "deployments": [{"booted": True, "version": "45.1"}]})
+        fallback_cmds: list[list[str]] = []
+
+        def _fallback_runner(argv, _timeout):
+            fallback_cmds.append(argv)
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=non_oci_status, stderr="")
+            if argv == ["rpm-ostree", "upgrade", "--check"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="AvailableUpdate:\n  Version: 45.2\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb_fb = SystemBackend(cmd_runner=_fallback_runner, sleep_fn=lambda _s: None)
+        res_fb = sb_fb.check_updates()
+        self.assertTrue(res_fb["ostree_available"])
+        self.assertIn(["rpm-ostree", "upgrade", "--check"], fallback_cmds)
 
 
 if __name__ == "__main__":

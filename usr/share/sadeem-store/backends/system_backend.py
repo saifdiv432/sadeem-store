@@ -330,6 +330,46 @@ class SystemBackend:
     def has_fwupdmgr(self) -> bool:
         return self._cmd_runner is not None or shutil.which("fwupdmgr") is not None
 
+    def has_skopeo(self) -> bool:
+        return self._cmd_runner is not None or shutil.which("skopeo") is not None
+
+    @staticmethod
+    def _parse_oci_ref(raw_ref: str) -> str:
+        """Extract bare OCI image reference from an ostree-image-signed/docker:// origin string."""
+        ref = str(raw_ref or "").strip()
+        if "docker://" in ref:
+            return ref.split("docker://", 1)[1].strip()
+        return ""
+
+    @staticmethod
+    def _collect_local_oci_digests(status_data: dict[str, Any]) -> tuple[str, str, set[str]]:
+        """
+        Return (oci_image_ref, booted_digest, known_digests) from `rpm-ostree status --json`,
+        including booted deployment digest and any staged pending-reboot deployment digest.
+        """
+        image_ref = ""
+        booted_digest = ""
+        known_digests: set[str] = set()
+        deployments = status_data.get("deployments") or []
+        if not isinstance(deployments, list):
+            return image_ref, booted_digest, known_digests
+
+        for idx, d in enumerate(deployments):
+            if not isinstance(d, dict):
+                continue
+            digest = str(d.get("container-image-reference-digest") or "").strip()
+            raw_ref = str(d.get("container-image-reference") or d.get("origin") or "").strip()
+            if d.get("booted") is True:
+                if not image_ref:
+                    image_ref = SystemBackend._parse_oci_ref(raw_ref)
+                booted_digest = digest
+                if digest:
+                    known_digests.add(digest)
+            elif d.get("staged") is True or (idx == 0 and d.get("booted") is False):
+                if digest:
+                    known_digests.add(digest)
+        return image_ref, booted_digest, known_digests
+
     def get_ostree_status_json(self) -> dict[str, Any]:
         if not self.has_rpm_ostree():
             return {}
@@ -404,9 +444,154 @@ class SystemBackend:
                 }
         return {"version": "", "origin": "", "digest": ""}
 
+    def _check_ostree_image_update(
+        self,
+        *,
+        status_data: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """
+        Detect OS image updates via `skopeo inspect --no-tags` for OCI images
+        (comparing remote Digest vs booted & staged digests), falling back cleanly
+        to `rpm-ostree upgrade --check` for non-OCI deployments or when skopeo is absent.
+        """
+        ostree_available = False
+        ostree_target_version = ""
+        ostree_changelog: list[str] = []
+        check_error = ""
+
+        data = status_data if status_data is not None else self.get_ostree_status_json()
+        image_ref, booted_digest, known_digests = self._collect_local_oci_digests(data)
+
+        if image_ref and self.has_skopeo():
+            try:
+                def _run_skopeo(_attempt: int) -> tuple[int, str]:
+                    r = self._run_sync(
+                        ["skopeo", "inspect", "--no-tags", f"docker://{image_ref}"],
+                        30,
+                    )
+                    combined = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+                    return r.returncode, combined
+
+                rc, out = run_command_with_network_retry(
+                    _run_skopeo,
+                    lambda: False,
+                    wait_fn=lambda d: (self._sleep_fn(min(d, 4.0)), True)[1],
+                    backoff_schedule=(2.0, 4.0),
+                )
+                if rc == 0 and out.strip():
+                    inspect_data = json.loads(out)
+                    remote_digest = str(inspect_data.get("Digest") or "").strip()
+                    labels = inspect_data.get("Labels") or {}
+                    if not isinstance(labels, dict):
+                        labels = {}
+                    ver = str(
+                        labels.get("org.opencontainers.image.version")
+                        or labels.get("version")
+                        or ""
+                    ).strip()
+                    created = str(
+                        inspect_data.get("Created")
+                        or labels.get("org.opencontainers.image.created")
+                        or ""
+                    ).strip()
+                    created_short = created[:10] if len(created) >= 10 else created
+                    linux_ver = str(labels.get("ostree.linux") or "").strip()
+
+                    if remote_digest and remote_digest not in known_digests:
+                        ostree_available = True
+                        if ver and created_short:
+                            ostree_target_version = f"{ver} ({created_short})"
+                        else:
+                            ostree_target_version = ver or created_short
+                        ostree_changelog.append(f"Image: {image_ref}")
+                        if ver:
+                            ostree_changelog.append(f"Version: {ver}")
+                        if created_short:
+                            ostree_changelog.append(f"Created: {created_short}")
+                        if linux_ver:
+                            ostree_changelog.append(f"Kernel: {linux_ver}")
+                        ostree_changelog.append(f"Remote Digest: {remote_digest}")
+                        if booted_digest:
+                            ostree_changelog.append(f"Booted Digest: {booted_digest}")
+                    return {
+                        "available": ostree_available,
+                        "target_version": ostree_target_version,
+                        "changelog": ostree_changelog,
+                        "error": check_error,
+                    }
+                if rc != 0:
+                    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                    check_error = lines[-1] if lines else f"skopeo inspect exited ({rc})"
+                    return {
+                        "available": False,
+                        "target_version": "",
+                        "changelog": [],
+                        "error": check_error,
+                    }
+            except Exception as exc:
+                check_error = str(exc)
+                return {
+                    "available": False,
+                    "target_version": "",
+                    "changelog": [],
+                    "error": check_error,
+                }
+
+        # Fallback for non-OCI ostree or when skopeo is unavailable
+        try:
+            def _run_check(_attempt: int) -> tuple[int, str]:
+                r = self._run_sync(["rpm-ostree", "upgrade", "--check"], 60)
+                combined = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+                return r.returncode, combined
+
+            rc, out = run_command_with_network_retry(
+                _run_check,
+                lambda: False,
+                wait_fn=lambda d: (self._sleep_fn(min(d, 4.0)), True)[1],
+                backoff_schedule=(2.0, 4.0),
+            )
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            low = out.lower()
+            no_upd = ("no updates available" in low) or ("no upgrade available" in low)
+            if rc == 0 and not no_upd:
+                avail_markers = (
+                    "availableupdate",
+                    "upgraded:",
+                    "added:",
+                    "removed:",
+                    "diff:",
+                    "available",
+                    "version:",
+                    "digest:",
+                    "timestamp:",
+                    "commit:",
+                    "new commit",
+                )
+                for ln in lines:
+                    l_low = ln.lower()
+                    if any(k in l_low for k in avail_markers):
+                        ostree_available = True
+                    if l_low.startswith("version:") and not ostree_target_version:
+                        ostree_target_version = ln.split(":", 1)[1].strip()
+                    ostree_changelog.append(ln)
+                if lines and not ostree_available:
+                    ostree_available = True
+            elif rc != 0 and not no_upd:
+                check_error = lines[-1] if lines else f"rpm-ostree check exited ({rc})"
+        except Exception as exc:
+            check_error = str(exc)
+
+        return {
+            "available": ostree_available,
+            "target_version": ostree_target_version,
+            "changelog": ostree_changelog,
+            "error": check_error,
+        }
+
     def check_updates(self) -> dict[str, Any]:
         """Check OCI/rpm-ostree image updates and fwupd firmware updates accurately."""
         self._wait_or_cancel_readonly_transaction(max_wait_sec=2.5)
+        status_data = self.get_ostree_status_json()
         guard = self.check_conflict_guard()
         booted = self.get_booted_info()
         ostree_available = False
@@ -416,49 +601,11 @@ class SystemBackend:
         check_error = ""
 
         if self.has_rpm_ostree() and guard == "ready":
-            try:
-                def _run_check(_attempt: int) -> tuple[int, str]:
-                    r = self._run_sync(["rpm-ostree", "upgrade", "--check"], 60)
-                    combined = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
-                    return r.returncode, combined
-
-                rc, out = run_command_with_network_retry(
-                    _run_check,
-                    lambda: False,
-                    wait_fn=lambda d: (self._sleep_fn(min(d, 4.0)), True)[1],
-                    backoff_schedule=(2.0, 4.0),
-                )
-                lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-                low = out.lower()
-                no_upd = ("no updates available" in low) or ("no upgrade available" in low)
-                if rc == 0 and not no_upd:
-                    avail_markers = (
-                        "availableupdate",
-                        "upgraded:",
-                        "added:",
-                        "removed:",
-                        "diff:",
-                        "available",
-                        "version:",
-                        "digest:",
-                        "timestamp:",
-                        "commit:",
-                        "new commit",
-                    )
-                    for ln in lines:
-                        l_low = ln.lower()
-                        if any(k in l_low for k in avail_markers):
-                            ostree_available = True
-                        if l_low.startswith("version:") and not ostree_target_version:
-                            ostree_target_version = ln.split(":", 1)[1].strip()
-                        ostree_changelog.append(ln)
-                    # If OCI check succeeded cleanly with output that wasn't "no updates", mark available
-                    if lines and not ostree_available:
-                        ostree_available = True
-                elif rc != 0 and not no_upd:
-                    check_error = lines[-1] if lines else f"rpm-ostree check exited ({rc})"
-            except Exception as exc:
-                check_error = str(exc)
+            res_img = self._check_ostree_image_update(status_data=status_data)
+            ostree_available = bool(res_img.get("available"))
+            ostree_target_version = str(res_img.get("target_version") or "")
+            ostree_changelog = list(res_img.get("changelog") or [])
+            check_error = str(res_img.get("error") or "")
 
         if self.has_fwupdmgr():
             try:
@@ -627,15 +774,8 @@ class SystemBackend:
 
         sys_avail = False
         if self.has_rpm_ostree():
-            try:
-                res = self._run_sync(["rpm-ostree", "upgrade", "--check"], 60)
-                out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
-                low = out.lower()
-                no_upd = ("no updates available" in low) or ("no upgrade available" in low)
-                if res.returncode == 0 and not no_upd and out:
-                    sys_avail = True
-            except Exception:
-                pass
+            res_img = self._check_ostree_image_update(status_data=status_data)
+            sys_avail = bool(res_img.get("available"))
 
         app_count = 0
         if flatpak_lister is not None:

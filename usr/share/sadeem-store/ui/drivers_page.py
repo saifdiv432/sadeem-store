@@ -28,6 +28,8 @@ class DriversPage(Gtk.ScrolledWindow):
         queue_mgr: QueueManager,
         on_reboot_prompt: Callable[[], None],
         on_toast: Callable[[str], None],
+        auto_scan: bool = False,
+        executor: Optional[Any] = None,
     ) -> None:
         super().__init__()
         self.set_vexpand(True)
@@ -36,6 +38,7 @@ class DriversPage(Gtk.ScrolledWindow):
         self.queue_mgr = queue_mgr
         self.on_reboot_prompt = on_reboot_prompt
         self.on_toast = on_toast
+        self._executor = executor
 
         self._analysis: dict[str, Any] = {}
         self._rec_checks: list[tuple[dict[str, Any], Gtk.CheckButton]] = []
@@ -77,7 +80,8 @@ class DriversPage(Gtk.ScrolledWindow):
         self._content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         self._root.append(self._content_box)
 
-        self.scan_async()
+        if auto_scan:
+            self.scan_async()
 
     def _clear_content(self) -> None:
         self._rec_checks.clear()
@@ -116,7 +120,10 @@ class DriversPage(Gtk.ScrolledWindow):
 
             GLib.idle_add(_apply)
 
-        threading.Thread(target=_worker, daemon=True).start()
+        if self._executor is not None:
+            self._executor.submit(_worker)
+        else:
+            threading.Thread(target=_worker, daemon=True).start()
 
     def _render(self) -> None:
         self._clear_content()
