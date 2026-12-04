@@ -559,15 +559,20 @@ class SystemBackend:
         reboot_needed = self.has_pending_reboot() or ("changes queued for next boot" in out.lower())
 
         if self.has_fwupdmgr() and not task_ctx.is_cancelled():
-            task_ctx.set_progress(max(tracker.fraction, 0.97), message=t("updates_stage_firmware"))
-            task_ctx.log(t("updates_stage_firmware"))
-            rc_fw, out_fw = run_streaming_command(
-                ["fwupdmgr", "update", "-y", "--no-reboot-check"],
-                on_line=task_ctx.log,
-                cancel_event=task_ctx.cancel_event,
-            )
-            if rc_fw == 0 and "successfully installed" in out_fw.lower():
-                reboot_needed = True
+            if shutil.which("fwupdmgr") is not None:
+                task_ctx.set_progress(max(tracker.fraction, 0.97), message=t("updates_stage_firmware"))
+                task_ctx.log(t("updates_stage_firmware"))
+                rc_fw, out_fw = run_streaming_command(
+                    ["fwupdmgr", "update", "-y", "--no-reboot-check"],
+                    on_line=task_ctx.log,
+                    cancel_event=task_ctx.cancel_event,
+                )
+                if rc_fw == 0 and "successfully installed" in out_fw.lower():
+                    reboot_needed = True
+            elif self._cmd_runner is not None:
+                res_fw = self._run_sync(["fwupdmgr", "update", "-y", "--no-reboot-check"], 60)
+                if res_fw.returncode == 0 and "successfully installed" in (res_fw.stdout or "").lower():
+                    reboot_needed = True
 
         done_msg = t("updates_stage_complete") if reboot_needed else t("updates_sys_none")
         task_ctx.set_progress(1.0, message=done_msg)
