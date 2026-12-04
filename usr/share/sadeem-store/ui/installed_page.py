@@ -13,7 +13,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gio, Gtk
 
 from i18n import localize_field, t
-from ui.widgets import build_app_icon, build_page_header, build_source_badge, safe_icon_name
+from ui.widgets import build_app_icon, build_source_badge, safe_icon_name
 from utils import format_bytes
 
 
@@ -45,21 +45,13 @@ class InstalledPage(Gtk.ScrolledWindow):
         clamp.set_tightening_threshold(640)
         self.set_child(clamp)
 
-        self._root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        self._root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         self._root.set_valign(Gtk.Align.START)
-        self._root.set_margin_top(14)
-        self._root.set_margin_bottom(28)
+        self._root.set_margin_top(12)
+        self._root.set_margin_bottom(24)
         self._root.set_margin_start(20)
         self._root.set_margin_end(20)
         clamp.set_child(self._root)
-
-        self._root.append(
-            build_page_header(
-                ["view-list-symbolic", "application-x-executable-symbolic"],
-                t("installed_banner_title"),
-                t("installed_banner_desc"),
-            )
-        )
 
         self._count_lbl = Gtk.Label(xalign=0)
         self._count_lbl.add_css_class("dim-label")
@@ -154,7 +146,6 @@ class InstalledPage(Gtk.ScrolledWindow):
                     icon_name=safe_icon_name(["user-trash-symbolic", "edit-delete-symbolic"])
                 )
                 rm_btn.add_css_class("flat")
-                rm_btn.add_css_class("destructive-action")
                 rm_btn.set_tooltip_text(t("btn_uninstall"))
                 rm_btn.connect("clicked", lambda _b, a=app: self.on_uninstall_app(a))
                 suffix_box.append(rm_btn)

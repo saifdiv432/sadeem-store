@@ -182,7 +182,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
         sidebar_toolbar = Adw.ToolbarView()
         sb_header = Adw.HeaderBar()
-        sb_title = Adw.WindowTitle(title=t("app_title"), subtitle="Sadeem 45")
+        sb_title = Adw.WindowTitle(title=t("app_title"), subtitle="")
         sb_header.set_title_widget(sb_title)
         sidebar_toolbar.add_top_bar(sb_header)
 
@@ -254,6 +254,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         # Always-working Gtk.MenuButton + QueuePopover for Download Manager
         self._queue_popover = QueuePopover(self.queue_mgr)
         self._queue_btn = Gtk.MenuButton()
+        self._queue_btn.add_css_class("flat")
         self._queue_btn.set_tooltip_text(t("queue_btn_tooltip"))
         self._queue_btn.set_popover(self._queue_popover)
         q_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -413,6 +414,20 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._sidebar_list.select_row(self._nav_rows["explore"])
         self._search_entry.grab_focus()
 
+    def set_active_tab(self, tab_name: str) -> None:
+        """Select a main navigation tab cleanly."""
+        norm = str(tab_name or "").strip().lower()
+        if norm not in self._nav_rows:
+            norm = "explore"
+        if self._nav_view.get_visible_page() != self._browse_nav_page:
+            self._nav_view.pop_to_page(self._browse_nav_page)
+        row = self._nav_rows[norm]
+        if self._sidebar_list.get_selected_row() is not row:
+            self._sidebar_list.select_row(row)
+        else:
+            self._active_nav = norm
+            self._page_stack.set_visible_child_name(norm)
+
     def _on_nav_selected(self, _lb: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]) -> None:
         if row is None:
             return
@@ -519,6 +534,14 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             try:
                 if self._closing:
                     return
+                # Immediately detect installed Flatpak/GitHub/Distrobox apps so Sadeem Picks
+                # filters already-installed apps right away without waiting on Flathub API sync.
+                self._installed_flatpaks = self.flatpak.list_installed()
+                self._installed_github = self.github.list_installed()
+                self._installed_distrobox = self.distrobox.list_installed()
+                if not self._closing:
+                    GLib.idle_add(self._refresh_all_views)
+
                 for item in self.catalog_items:
                     if item.get("backend") != "flatpak" and item.get("icon_url"):
                         fetch_image_async(
@@ -553,7 +576,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             self._installed_flatpaks = self.flatpak.list_installed()
             self._installed_github = self.github.list_installed()
             self._installed_distrobox = self.distrobox.list_installed()
-            GLib.idle_add(self._refresh_installed_page)
+            if not self._closing:
+                GLib.idle_add(self._refresh_all_views)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1134,7 +1158,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             dlg = Adw.AboutDialog(
                 application_name=t("app_title"),
                 application_icon="org.sadeem.Store",
-                version="1.0.2",
+                version="1.0.3",
                 developer_name="Sadeem OS",
                 license_type=Gtk.License.GPL_3_0,
                 comments=t("about_comments"),
@@ -1146,7 +1170,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 transient_for=self,
                 application_name=t("app_title"),
                 application_icon="org.sadeem.Store",
-                version="1.0.2",
+                version="1.0.3",
                 developer_name="Sadeem OS",
                 license_type=Gtk.License.GPL_3_0,
                 comments=t("about_comments"),
@@ -1172,25 +1196,56 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         return False
 
 
+def _parse_tab_arg(args: list[str]) -> Optional[str]:
+    for i, a in enumerate(args):
+        if a.startswith("--tab=") or a.startswith("--page="):
+            return a.split("=", 1)[1].strip().lower()
+        if a in ("--tab", "--page") and i + 1 < len(args):
+            return args[i + 1].strip().lower()
+    return None
+
+
 class SadeemStoreApp(Adw.Application):
-    """Adw.Application entry class."""
+    """Adw.Application entry class with CLI --tab= routing."""
 
     def __init__(self) -> None:
         super().__init__(
             application_id=APP_ID,
-            flags=Gio.ApplicationFlags.FLAGS_NONE,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
+        self._pending_tab: Optional[str] = None
 
     def do_activate(self) -> None:
         win = self.props.active_window
         if not win:
             win = SadeemStoreWindow(self)
+        if self._pending_tab:
+            win.set_active_tab(self._pending_tab)
+            self._pending_tab = None
         win.present()
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        args = command_line.get_arguments()
+        tab = _parse_tab_arg(args)
+        if tab:
+            self._pending_tab = tab
+        self.activate()
+        return 0
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    args = list(argv if argv is not None else sys.argv)
+    if "--check-background" in args:
+        sb = SystemBackend()
+        db = StoreDB()
+        try:
+            fp = FlatpakBackend(db)
+            sb.run_background_update_check(flatpak_lister=fp.list_updates)
+        finally:
+            db.close()
+        return 0
     app = SadeemStoreApp()
-    return app.run(argv or sys.argv)
+    return app.run(args)
 
 
 if __name__ == "__main__":

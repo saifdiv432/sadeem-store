@@ -15,7 +15,7 @@ from gi.repository import Adw, GLib, Gtk
 from backends.drivers_backend import DriversBackend
 from backends.queue_manager import QueueManager, QueueTask
 from i18n import t
-from ui.widgets import build_page_header, safe_icon_name
+from ui.widgets import safe_icon_name
 
 
 class DriversPage(Gtk.ScrolledWindow):
@@ -55,12 +55,16 @@ class DriversPage(Gtk.ScrolledWindow):
         clamp.set_child(self._root)
 
         top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        hdr = build_page_header(
-            ["video-display-symbolic", "applications-system-symbolic"],
-            t("drivers_banner_title"),
-            t("drivers_banner_desc"),
-        )
+        hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         hdr.set_hexpand(True)
+        title_lbl = Gtk.Label(label=t("drivers_banner_title"), xalign=0)
+        title_lbl.add_css_class("title-2")
+        sub_lbl = Gtk.Label(label=t("drivers_banner_desc"), xalign=0)
+        sub_lbl.add_css_class("dim-label")
+        sub_lbl.add_css_class("caption")
+        sub_lbl.set_wrap(True)
+        hdr.append(title_lbl)
+        hdr.append(sub_lbl)
         top_row.append(hdr)
 
         self._rescan_btn = Gtk.Button(label=t("drivers_rescan"))

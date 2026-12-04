@@ -43,8 +43,8 @@ SADEEM_STORE_CSS = """
 }
 .sadeem-hero-card {
     background: linear-gradient(135deg, #7a1c33 0%, #4b1530 48%, #115e59 100%);
-    border-radius: 18px;
-    padding: 22px;
+    border-radius: 16px;
+    padding: 20px 54px;
     color: #ffffff;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
 }
@@ -110,15 +110,12 @@ SADEEM_STORE_CSS = """
     background-color: rgba(255, 255, 255, 0.92);
 }
 .sadeem-app-card {
-    border-radius: 14px;
-    padding: 14px;
-    border: 1px solid alpha(currentColor, 0.11);
-    background-color: alpha(currentColor, 0.03);
+    border-radius: 12px;
+    padding: 12px 14px;
     transition: background-color 140ms ease, border-color 140ms ease;
 }
 .sadeem-app-card:hover {
-    background-color: alpha(currentColor, 0.07);
-    border-color: rgba(122, 28, 51, 0.45);
+    background-color: alpha(currentColor, 0.06);
 }
 .sadeem-pill-badge {
     border-radius: 9999px;
@@ -193,8 +190,9 @@ SADEEM_STORE_CSS = """
     font-weight: 600;
 }
 .sadeem-chip-active {
-    background-color: #7a1c33;
-    color: #ffffff;
+    background-color: alpha(currentColor, 0.16);
+    color: @window_fg_color;
+    font-weight: 700;
 }
 .sadeem-screenshot-thumb {
     border-radius: 12px;
@@ -560,18 +558,18 @@ def build_app_card(
 ) -> Gtk.Button:
     """Create a clickable, responsive app card for FlowBox grids."""
     card_btn = Gtk.Button()
-    card_btn.add_css_class("flat")
+    card_btn.add_css_class("card")
     card_btn.add_css_class("sadeem-app-card")
     card_btn.set_hexpand(True)
 
     root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
     root.set_hexpand(True)
 
-    icon = build_app_icon(app, size=52)
+    icon = build_app_icon(app, size=48)
     icon.set_valign(Gtk.Align.START)
     root.append(icon)
 
-    info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
     info.set_hexpand(True)
 
     top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)

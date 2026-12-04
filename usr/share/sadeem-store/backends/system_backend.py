@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
+import threading
 import time
 from typing import Any, Callable, Optional
 
@@ -604,3 +607,135 @@ class SystemBackend:
             return True
         except Exception:
             return False
+
+    def run_background_update_check(
+        self,
+        *,
+        flatpak_lister: Optional[Callable[[], list[dict[str, Any]]]] = None,
+        notifier: Optional[Callable[[str, str], None]] = None,
+    ) -> dict[str, Any]:
+        """
+        Quietly check OS image and Flatpak updates for timer notifications.
+        Silently exits if any rpm-ostree transaction is active or if a reboot is pending.
+        Never computes or displays full OCI container image size.
+        """
+        status_data = self.get_ostree_status_json()
+        if classify_ostree_transaction(status_data.get("transaction")) != "none":
+            return {"skipped": "active_transaction", "notified": False}
+        if self.has_pending_reboot():
+            return {"skipped": "pending_reboot", "notified": False}
+
+        sys_avail = False
+        if self.has_rpm_ostree():
+            try:
+                res = self._run_sync(["rpm-ostree", "upgrade", "--check"], 60)
+                out = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+                low = out.lower()
+                no_upd = ("no updates available" in low) or ("no upgrade available" in low)
+                if res.returncode == 0 and not no_upd and out:
+                    sys_avail = True
+            except Exception:
+                pass
+
+        app_count = 0
+        if flatpak_lister is not None:
+            try:
+                app_count = len(flatpak_lister() or [])
+            except Exception:
+                app_count = 0
+        elif shutil.which("flatpak"):
+            try:
+                res_fp = self._run_sync(
+                    ["flatpak", "remote-ls", "--updates", "--app", "--columns=application"],
+                    25,
+                )
+                if res_fp.returncode == 0 and res_fp.stdout.strip():
+                    app_count = len([ln for ln in res_fp.stdout.splitlines() if ln.strip()])
+            except Exception:
+                app_count = 0
+
+        if not sys_avail and app_count <= 0:
+            return {"skipped": "up_to_date", "notified": False}
+
+        title = t("notif_updates_title")
+        if sys_avail and app_count > 0:
+            body = t("notif_updates_body_both", count=app_count)
+        elif sys_avail:
+            body = t("notif_updates_body_sys")
+        else:
+            body = t("notif_updates_body_apps", count=app_count)
+
+        if notifier is not None:
+            notifier(title, body)
+        else:
+            send_store_notification(title, body)
+
+        return {
+            "notified": True,
+            "sys_avail": sys_avail,
+            "app_count": app_count,
+            "title": title,
+            "body": body,
+        }
+
+
+def build_store_notification_command(title: str, body: str) -> list[str]:
+    """Build notify-send command attributed to org.sadeem.Store (متجر سديم)."""
+    return [
+        "notify-send",
+        "-a",
+        t("app_title"),
+        "-i",
+        "org.sadeem.Store",
+        "-h",
+        "string:desktop-entry:org.sadeem.Store",
+        "-u",
+        "normal",
+        f"--action=default={t('notif_open_updates')}",
+        "--",
+        title,
+        body,
+    ]
+
+
+def send_store_notification(title: str, body: str) -> bool:
+    """Send desktop notification attributed to org.sadeem.Store that opens --tab=updates."""
+    if not shutil.which("notify-send"):
+        return False
+    try:
+        cmd = build_store_notification_command(title, body)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+
+        def _wait_for_click() -> None:
+            try:
+                out, _ = proc.communicate(timeout=300)
+                if out and out.strip() == "default":
+                    target_cmd = (
+                        ["/usr/bin/sadeem-store", "--tab=updates"]
+                        if os.path.exists("/usr/bin/sadeem-store")
+                        else (
+                            ["sadeem-store", "--tab=updates"]
+                            if shutil.which("sadeem-store")
+                            else [sys.executable, sys.argv[0], "--tab=updates"]
+                        )
+                    )
+                    subprocess.Popen(
+                        target_cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+            except Exception:
+                pass
+
+        threading.Thread(target=_wait_for_click, daemon=True).start()
+        return True
+    except Exception:
+        return False

@@ -1,5 +1,5 @@
 Name:           sadeem-store
-Version:        %{?pkg_version}%{!?pkg_version:1.0.2}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.3}
 Release:        1
 Summary:        Sadeem Store — Modern Software Center for Sadeem OS (GTK4 + Libadwaita)
 License:        GPL-3.0-or-later
@@ -46,6 +46,13 @@ install -D -m 0644 usr/share/applications/org.sadeem.Store.desktop %{buildroot}%
 install -D -m 0644 usr/share/icons/hicolor/scalable/apps/org.sadeem.Store.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.sadeem.Store.svg
 ln -sfn org.sadeem.Store.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/sadeem-store.svg
 
+install -D -m 0644 etc/polkit-1/rules.d/49-sadeem-updater.rules %{buildroot}%{_sysconfdir}/polkit-1/rules.d/49-sadeem-updater.rules
+
+install -D -m 0644 usr/lib/systemd/user/sadeem-store-check.service %{buildroot}%{_prefix}/lib/systemd/user/sadeem-store-check.service
+install -D -m 0644 usr/lib/systemd/user/sadeem-store-check.timer %{buildroot}%{_prefix}/lib/systemd/user/sadeem-store-check.timer
+install -d -m 0755 %{buildroot}%{_prefix}/lib/systemd/user/timers.target.wants
+ln -sfn ../sadeem-store-check.timer %{buildroot}%{_prefix}/lib/systemd/user/timers.target.wants/sadeem-store-check.timer
+
 %post
 gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 
@@ -59,8 +66,17 @@ gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 %{_datadir}/applications/org.sadeem.Store.desktop
 %{_datadir}/icons/hicolor/scalable/apps/org.sadeem.Store.svg
 %{_datadir}/icons/hicolor/scalable/apps/sadeem-store.svg
+%config(noreplace) %{_sysconfdir}/polkit-1/rules.d/49-sadeem-updater.rules
+%{_prefix}/lib/systemd/user/sadeem-store-check.service
+%{_prefix}/lib/systemd/user/sadeem-store-check.timer
+%{_prefix}/lib/systemd/user/timers.target.wants/sadeem-store-check.timer
 
 %changelog
+* Fri Dec 04 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.3-1
+- Polish UI: remove sidebar subtitle, set flat header download button, drop colored top page icon badges, full-width carousel banner with inner overlay arrows, standard Libadwaita .card tiles, neutral active category chips, and immediate installed Flatpak filtering in Explore picks
+- Migrate Polkit 49-sadeem-updater.rules and systemd user timer (sadeem-store-check.timer) to sadeem-store
+- Add clean --check-background handler skipping active rpm-ostree transactions and pending reboots silently, reporting honest update notifications without misleading full OCI image sizes, attributed to org.sadeem.Store opening --tab=updates
+
 * Fri Dec 04 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.2-1
 - Remove false sadeem-system process conflict block and rely solely on rpm-ostree status --json transaction state (auto-waiting/cancelling read-only check/refresh-md transactions)
 - Redesign Updates page with a clear 4-state sequential workflow and live inline ProgressBar, stage status, cancel control, and streaming log expander inside the update cards

@@ -52,10 +52,10 @@ class CategoriesPage(Gtk.ScrolledWindow):
         clamp.set_tightening_threshold(720)
         self.set_child(clamp)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         root.set_valign(Gtk.Align.START)
-        root.set_margin_top(16)
-        root.set_margin_bottom(28)
+        root.set_margin_top(12)
+        root.set_margin_bottom(24)
         root.set_margin_start(20)
         root.set_margin_end(20)
         clamp.set_child(root)

@@ -13,7 +13,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
 from i18n import t
-from ui.widgets import build_page_header, safe_icon_name
+from ui.widgets import safe_icon_name
 from utils import format_bytes
 
 
@@ -60,21 +60,13 @@ class UpdatesPage(Gtk.ScrolledWindow):
         clamp.set_tightening_threshold(720)
         self.set_child(clamp)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         root.set_valign(Gtk.Align.START)
-        root.set_margin_top(14)
-        root.set_margin_bottom(28)
+        root.set_margin_top(12)
+        root.set_margin_bottom(24)
         root.set_margin_start(20)
         root.set_margin_end(20)
         clamp.set_child(root)
-
-        root.append(
-            build_page_header(
-                ["software-update-available-symbolic", "view-refresh-symbolic"],
-                t("updates_banner_title"),
-                t("updates_banner_desc"),
-            )
-        )
 
         # Single clear top reboot banner when a new deployment is staged
         self._reboot_banner = Adw.Banner(title=t("updates_sys_pending_reboot"))

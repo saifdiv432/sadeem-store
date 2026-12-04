@@ -49,10 +49,10 @@ class ExplorePage(Gtk.ScrolledWindow):
         clamp.set_tightening_threshold(720)
         self.set_child(clamp)
 
-        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
+        self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         self.root.set_valign(Gtk.Align.START)
-        self.root.set_margin_top(16)
-        self.root.set_margin_bottom(28)
+        self.root.set_margin_top(12)
+        self.root.set_margin_bottom(24)
         self.root.set_margin_start(20)
         self.root.set_margin_end(20)
         clamp.set_child(self.root)
@@ -60,7 +60,7 @@ class ExplorePage(Gtk.ScrolledWindow):
         self._stack = Gtk.Stack()
         self.root.append(self._stack)
 
-        self._home_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22)
+        self._home_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         self._stack.add_named(self._home_box, "home")
 
         self._search_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -202,13 +202,11 @@ class ExplorePage(Gtk.ScrolledWindow):
         cat_section.append(cat_flow)
         self._home_box.append(cat_section)
 
-        # 3. Sadeem Picks (hide built-in system apps and place non-installed apps first)
+        # 3. Sadeem Picks (hide built-in system apps and exclude already installed apps)
         filtered_picks = [
             a for a in picks
             if a.get("backend") != "system" and str(a.get("id", "")) not in installed_ids
         ]
-        if not filtered_picks:
-            filtered_picks = [a for a in picks if a.get("backend") != "system"]
         if filtered_picks:
             sec = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             h = Gtk.Label(label=t("explore_sadeem_picks"), xalign=0)
@@ -332,8 +330,7 @@ class ExplorePage(Gtk.ScrolledWindow):
         hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
         hero.add_css_class("sadeem-hero-card")
         hero.add_css_class(f"sadeem-hero-slide-{idx % 6}")
-        hero.set_margin_start(36)
-        hero.set_margin_end(36)
+        hero.set_hexpand(True)
 
         icon = build_app_icon(app, size=76)
         icon.set_valign(Gtk.Align.CENTER)

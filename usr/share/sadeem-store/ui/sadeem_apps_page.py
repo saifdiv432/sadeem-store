@@ -12,7 +12,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
 from i18n import t
-from ui.widgets import build_app_card, build_page_header
+from ui.widgets import build_app_card
 
 
 class SadeemAppsPage(Gtk.ScrolledWindow):
@@ -28,20 +28,17 @@ class SadeemAppsPage(Gtk.ScrolledWindow):
         clamp.set_tightening_threshold(760)
         self.set_child(clamp)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        root.set_margin_top(20)
-        root.set_margin_bottom(28)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        root.set_margin_top(12)
+        root.set_margin_bottom(24)
         root.set_margin_start(20)
         root.set_margin_end(20)
         clamp.set_child(root)
 
-        root.append(
-            build_page_header(
-                ["sadeem-logo", "start-here-symbolic", "applications-system-symbolic"],
-                t("sadeem_banner_title"),
-                t("sadeem_banner_desc"),
-            )
-        )
+        hdr_desc = Gtk.Label(label=t("sadeem_banner_desc"), xalign=0)
+        hdr_desc.add_css_class("dim-label")
+        hdr_desc.set_wrap(True)
+        root.append(hdr_desc)
 
         self._flow = Gtk.FlowBox()
         self._flow.set_selection_mode(Gtk.SelectionMode.NONE)

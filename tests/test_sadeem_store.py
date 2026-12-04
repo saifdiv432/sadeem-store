@@ -1013,11 +1013,114 @@ class TestQueueAndPackaging(unittest.TestCase):
                         spec_txt = sf.read()
                     self.assertIn("*.svg", spec_txt)
                     self.assertIn("*.png", spec_txt)
-                    self.assertIn("1.0.2", spec_txt)
+                    self.assertIn("1.0.3", spec_txt)
+                    self.assertIn("49-sadeem-updater.rules", spec_txt)
+                    self.assertIn("sadeem-store-check.timer", spec_txt)
                     # Silence unused Gtk import warning
                     self.assertIsNotNone(Gtk)
             finally:
                 httpd.shutdown()
+
+    def test_v103_background_check_polkit_timer_and_polish(self):
+        from backends.system_backend import build_store_notification_command
+        from ui.widgets import SADEEM_STORE_CSS
+
+        # Migrated Polkit rule and systemd user timer/service must exist
+        polkit_path = os.path.join(REPO_ROOT, "etc/polkit-1/rules.d/49-sadeem-updater.rules")
+        svc_path = os.path.join(REPO_ROOT, "usr/lib/systemd/user/sadeem-store-check.service")
+        tmr_path = os.path.join(REPO_ROOT, "usr/lib/systemd/user/sadeem-store-check.timer")
+        for p in (polkit_path, svc_path, tmr_path):
+            self.assertTrue(os.path.isfile(p), f"Missing migrated file: {p}")
+        with open(svc_path, "r", encoding="utf-8") as f:
+            svc_txt = f.read()
+        self.assertIn("/usr/bin/sadeem-store --check-background", svc_txt)
+
+        # Active transaction must skip silently without calling upgrade --check or notifying
+        notified: list[tuple[str, str]] = []
+        cmds_seen: list[list[str]] = []
+
+        def _active_tx_runner(argv, _timeout):
+            cmds_seen.append(argv)
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps({"transaction": ["Upgrade"], "deployments": [{"booted": True}]}), stderr=""
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb_tx = SystemBackend(cmd_runner=_active_tx_runner, sleep_fn=lambda _s: None)
+        res_tx = sb_tx.run_background_update_check(
+            flatpak_lister=lambda: [{"id": "org.kde.krita"}],
+            notifier=lambda ttl, bdy: notified.append((ttl, bdy)),
+        )
+        self.assertEqual(res_tx.get("skipped"), "active_transaction")
+        self.assertFalse(res_tx.get("notified"))
+        self.assertEqual(notified, [])
+        self.assertNotIn(["rpm-ostree", "upgrade", "--check"], cmds_seen)
+
+        # Pending reboot must also skip silently
+        def _reboot_runner(argv, _timeout):
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"transaction": None, "deployments": [{"booted": False, "staged": True}]}),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb_rb = SystemBackend(cmd_runner=_reboot_runner, sleep_fn=lambda _s: None)
+        res_rb = sb_rb.run_background_update_check(
+            flatpak_lister=lambda: [{"id": "org.kde.krita"}],
+            notifier=lambda ttl, bdy: notified.append((ttl, bdy)),
+        )
+        self.assertEqual(res_rb.get("skipped"), "pending_reboot")
+        self.assertEqual(notified, [])
+
+        # Honest notification when updates exist: no skopeo/OCI size numbers, org.sadeem.Store identity
+        skopeo_seen: list[list[str]] = []
+
+        def _avail_runner(argv, _timeout):
+            skopeo_seen.append(argv)
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=json.dumps({"transaction": None, "deployments": [{"booted": True}]}), stderr=""
+                )
+            if argv == ["rpm-ostree", "upgrade", "--check"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="AvailableUpdate:\n  Version: 45.99\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        set_lang("ar")
+        try:
+            sb_ok = SystemBackend(cmd_runner=_avail_runner, sleep_fn=lambda _s: None)
+            res_ok = sb_ok.run_background_update_check(
+                flatpak_lister=lambda: [{"id": "app.one"}, {"id": "app.two"}],
+                notifier=lambda ttl, bdy: notified.append((ttl, bdy)),
+            )
+            self.assertTrue(res_ok.get("notified"))
+            self.assertEqual(len(notified), 1)
+            self.assertNotIn("MB", notified[0][1])
+            self.assertNotIn("3170", notified[0][1])
+            self.assertFalse(any(cmd and cmd[0] == "skopeo" for cmd in skopeo_seen))
+
+            ncmd = build_store_notification_command(notified[0][0], notified[0][1])
+            self.assertIn("org.sadeem.Store", ncmd)
+            self.assertIn("string:desktop-entry:org.sadeem.Store", ncmd)
+        finally:
+            set_lang("en")
+
+        # Active category chip CSS must be neutral grey (no bright burgundy)
+        chip_block = SADEEM_STORE_CSS.split(".sadeem-chip-active {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("#7a1c33", chip_block.lower())
+
+        # Verify zero circular gradient badge headers left in Drivers, Updates, Installed, SadeemApps pages
+        for rel in (
+            "usr/share/sadeem-store/ui/drivers_page.py",
+            "usr/share/sadeem-store/ui/updates_page.py",
+            "usr/share/sadeem-store/ui/installed_page.py",
+            "usr/share/sadeem-store/ui/sadeem_apps_page.py",
+        ):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as f:
+                self.assertNotIn("build_page_header(", f.read(), f"Gradient badge header left in {rel}")
 
     def test_gtk_widgets_and_4state_updates_page_when_display_available(self):
         import gi
@@ -1033,6 +1136,7 @@ class TestQueueAndPackaging(unittest.TestCase):
 
         card = build_app_card({"id": "zapfast", "name": "ZapFast", "backend": "github", "verified": True})
         self.assertIsNotNone(card)
+        self.assertTrue(card.has_css_class("card"))
 
         page = UpdatesPage(
             on_check_apps=lambda: None,

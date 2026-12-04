@@ -1,0 +1,10 @@
+[Unit]
+Description=Sadeem Store Background Update Check Timer
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=12h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
