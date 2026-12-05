@@ -804,13 +804,26 @@ class FlatpakBackend:
 
     def _run_flatpak_task(self, argv: list[str], task_ctx: Any) -> tuple[int, str]:
         def _run_once(_attempt: int) -> tuple[int, str]:
+            step_state = {"steps": 0, "seen_pct": False}
+
             def _on_line(line: str) -> None:
                 task_ctx.log(line)
                 frac, speed = parse_flatpak_progress_line(line)
                 if frac is not None or speed is not None:
+                    if frac is not None:
+                        step_state["seen_pct"] = True
                     task_ctx.set_progress(frac, speed_mbps=speed)
+                elif not step_state["seen_pct"]:
+                    low = line.strip().lower()
+                    if low.startswith(("updating ", "installing ", "downloading ", "uninstalling ")):
+                        step_state["steps"] += 1
+                        est = min(0.92, 0.14 * step_state["steps"])
+                        task_ctx.set_progress(est)
 
-            return run_streaming_command(argv, on_line=_on_line, cancel_event=task_ctx.cancel_event)
+            rc, out = run_streaming_command(argv, on_line=_on_line, cancel_event=task_ctx.cancel_event, use_pty=True)
+            if rc == 0:
+                task_ctx.set_progress(1.0)
+            return rc, out
 
         def _on_retry(attempt: int, max_attempts: int, delay: float) -> None:
             task_ctx.set_status("retrying", f"Retry {attempt}/{max_attempts} ({delay:.0f}s)")

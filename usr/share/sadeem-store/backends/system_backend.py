@@ -357,6 +357,11 @@ class SystemBackend:
         for idx, d in enumerate(deployments):
             if not isinstance(d, dict):
                 continue
+            ref_dig = str(d.get("container-image-reference-digest") or "").strip()
+            if ref_dig:
+                known_digests.add(ref_dig)
+                if d.get("booted") and not booted_digest:
+                    booted_digest = ref_dig
             digest = str(d.get("container-image-reference-digest") or "").strip()
             raw_ref = str(d.get("container-image-reference") or d.get("origin") or "").strip()
             if d.get("booted") is True:
