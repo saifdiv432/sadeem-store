@@ -522,8 +522,12 @@ class UpdatesPage(Gtk.ScrolledWindow):
 
     @classmethod
     def _update_log_view(cls, tv: Gtk.TextView, raw_logs: list[str]) -> None:
+        new_text = "\n".join(cls._clean_log_lines(raw_logs))
+        if getattr(tv, "_sadeem_last_log_text", None) == new_text:
+            return
+        tv._sadeem_last_log_text = new_text
         buf = tv.get_buffer()
-        buf.set_text("\n".join(cls._clean_log_lines(raw_logs)))
+        buf.set_text(new_text)
         try:
             end_iter = buf.get_end_iter()
             tv.scroll_to_iter(end_iter, 0.0, False, 0.0, 1.0)

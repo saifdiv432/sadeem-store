@@ -1327,5 +1327,36 @@ class TestQueueAndPackaging(unittest.TestCase):
         self.assertIn(["rpm-ostree", "upgrade", "--check"], fallback_cmds)
 
 
+
+    def test_v108_update_log_view_skips_unchanged_cleaned_text(self):
+        from ui.updates_page import UpdatesPage
+
+        class DummyBuf:
+            def __init__(self):
+                self.calls = []
+            def set_text(self, text):
+                self.calls.append(text)
+            def get_end_iter(self):
+                return object()
+
+        class DummyTV:
+            def __init__(self):
+                self.buf = DummyBuf()
+                self.scrolls = 0
+            def get_buffer(self):
+                return self.buf
+            def scroll_to_iter(self, *_args):
+                self.scrolls += 1
+
+        tv = DummyTV()
+        UpdatesPage._update_log_view(tv, ["⠋ Downloading metadata...", "⠙ Downloading metadata..."])
+        UpdatesPage._update_log_view(tv, ["⠋ Downloading metadata...", "⠹ Downloading metadata..."])
+        self.assertEqual(len(tv.buf.calls), 1)
+        self.assertEqual(tv.scrolls, 1)
+        UpdatesPage._update_log_view(tv, ["⠋ Downloading metadata...", "⠸ Writing objects..."])
+        self.assertEqual(len(tv.buf.calls), 2)
+        self.assertEqual(tv.scrolls, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

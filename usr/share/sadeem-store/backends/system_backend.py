@@ -503,6 +503,18 @@ class SystemBackend:
                     linux_ver = str(labels.get("ostree.linux") or "").strip()
 
                     if remote_digest and remote_digest not in known_digests:
+                        try:
+                            raw_res = self._run_sync(["skopeo", "inspect", "--raw", f"docker://{image_ref}"], 20)
+                            if raw_res.returncode == 0 and (raw_res.stdout or "").strip():
+                                raw_meta = json.loads(raw_res.stdout)
+                                for mf in (raw_meta.get("manifests") or []):
+                                    mdig = str(mf.get("digest") or "").strip()
+                                    if mdig and mdig in known_digests:
+                                        remote_digest = mdig
+                                        break
+                        except Exception:
+                            pass
+                    if remote_digest and remote_digest not in known_digests:
                         ostree_available = True
                         if ver and created_short:
                             ostree_target_version = f"{ver} ({created_short})"
