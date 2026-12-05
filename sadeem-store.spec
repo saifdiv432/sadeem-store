@@ -1,5 +1,5 @@
 Name:           sadeem-store
-Version:        %{?pkg_version}%{!?pkg_version:1.0.4}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.5}
 Release:        1
 Summary:        Sadeem Store — Modern Software Center for Sadeem OS (GTK4 + Libadwaita)
 License:        GPL-3.0-or-later

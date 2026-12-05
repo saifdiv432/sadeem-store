@@ -345,6 +345,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
         for r in self._app_rows:
             self._apps_group.remove(r)
         self._app_rows.clear()
+        self._app_update_btns: list[Gtk.Button] = []
 
         if not self._app_updates:
             msg = t("updates_never_checked") if initial else t("updates_apps_none")
@@ -388,6 +389,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
             btn.set_sensitive(self._apps_state != "running")
             btn.connect("clicked", lambda _b, u=upd: self.on_update_single_app(u))
             row.add_suffix(btn)
+            self._app_update_btns.append(btn)
 
             self._apps_group.add(row)
             self._app_rows.append(row)
@@ -505,6 +507,33 @@ class UpdatesPage(Gtk.ScrolledWindow):
         else:
             self._changelog_exp.set_visible(False)
 
+    @staticmethod
+    def _clean_log_lines(raw_logs: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        last_norm = ""
+        for ln in raw_logs:
+            norm = str(ln or "").lstrip("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\\|/- ").strip()
+            if not norm or norm == last_norm:
+                continue
+            cleaned.append(norm)
+            last_norm = norm
+        return cleaned[-120:]
+
+    @classmethod
+    def _update_log_view(cls, tv: Gtk.TextView, raw_logs: list[str]) -> None:
+        buf = tv.get_buffer()
+        buf.set_text("\n".join(cls._clean_log_lines(raw_logs)))
+        try:
+            end_iter = buf.get_end_iter()
+            tv.scroll_to_iter(end_iter, 0.0, False, 0.0, 1.0)
+        except Exception:
+            pass
+
+    def _sync_app_row_buttons(self) -> None:
+        sensitive = self._apps_state != "running"
+        for btn in getattr(self, "_app_update_btns", []):
+            btn.set_sensitive(sensitive)
+
     def sync_task_progress(self, task: Any) -> None:
         """Update inline progress bar, percentage, stage description, and live log from QueueTask."""
         if task is None:
@@ -516,19 +545,23 @@ class UpdatesPage(Gtk.ScrolledWindow):
         message = str(getattr(task, "message", "") or "").strip()
         logs = list(getattr(task, "logs", []) or [])
         is_active = status in ("queued", "running", "retrying")
+        is_queued = status == "queued"
 
-        pct_str = f"{int(round(progress * 100))}%"
+        pct_str = "…" if is_queued else f"{int(round(progress * 100))}%"
+        queued_lbl = t("queue_status_queued")
+        if queued_lbl == "queue_status_queued":
+            queued_lbl = "Queued — waiting for active operation..."
 
         if app_id == "sadeem-os-image" or action == "sys_update":
             if is_active:
                 self._sys_state = "running"
                 self._apply_sys_button_state()
-                self._sys_progress_bar.set_fraction(progress)
+                self._sys_progress_bar.set_fraction(0.0 if is_queued else progress)
                 self._sys_progress_bar.set_text(pct_str)
-                self._sys_stage_lbl.set_text(message or t("updates_sys_running_desc"))
+                self._sys_stage_lbl.set_text(queued_lbl if is_queued else (message or t("updates_sys_running_desc")))
                 if len(logs) != self._last_sys_log_count:
                     self._last_sys_log_count = len(logs)
-                    self._sys_log_tv.get_buffer().set_text("\n".join(logs[-120:]))
+                    self._update_log_view(self._sys_log_tv, logs)
             else:
                 self._last_sys_log_count = 0
                 if status in ("cancelled", "failed") and self._sys_state == "running":
@@ -538,14 +571,16 @@ class UpdatesPage(Gtk.ScrolledWindow):
             if is_active:
                 self._apps_state = "running"
                 self._apply_apps_button_state()
-                self._apps_progress_bar.set_fraction(progress)
+                self._sync_app_row_buttons()
+                self._apps_progress_bar.set_fraction(0.0 if is_queued else progress)
                 self._apps_progress_bar.set_text(pct_str)
-                self._apps_stage_lbl.set_text(message or t("updates_apps_running_desc"))
+                self._apps_stage_lbl.set_text(queued_lbl if is_queued else (message or t("updates_apps_running_desc")))
                 if len(logs) != self._last_apps_log_count:
                     self._last_apps_log_count = len(logs)
-                    self._apps_log_tv.get_buffer().set_text("\n".join(logs[-120:]))
+                    self._update_log_view(self._apps_log_tv, logs)
             else:
                 self._last_apps_log_count = 0
                 if status in ("done", "cancelled", "failed") and self._apps_state == "running":
                     self._apps_state = "available" if self._app_updates else "idle"
                     self._apply_apps_button_state()
+                    self._sync_app_row_buttons()
