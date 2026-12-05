@@ -2,6 +2,7 @@
 """Updates page: responsive 2-column 4-state cards with live inline progress & logs."""
 
 from __future__ import annotations
+import re
 
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -512,7 +513,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
         cleaned: list[str] = []
         last_norm = ""
         for ln in raw_logs:
-            norm = str(ln or "").lstrip("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\\|/- ").strip()
+            norm = re.sub(r"^[\u2800-\u28ff\\|/\-\s]+", "", str(ln or "")).strip()
             if not norm or norm == last_norm:
                 continue
             cleaned.append(norm)
