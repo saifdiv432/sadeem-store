@@ -29,10 +29,14 @@ FLATHUB_ICON_BASE = "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128"
 APPSTREAM_INDEX_VERSION = "2"
 
 
-def resolve_local_appstream_icon(app_id: str) -> str:
-    """Resolve local AppStream cached icon PNG path if available on disk."""
-    if not app_id or not validate_app_id(app_id):
-        return ""
+_APPSTREAM_ICON_CACHE: Optional[dict[str, str]] = None
+
+
+def _get_appstream_icon_map() -> dict[str, str]:
+    global _APPSTREAM_ICON_CACHE
+    if _APPSTREAM_ICON_CACHE is not None:
+        return _APPSTREAM_ICON_CACHE
+    mapping: dict[str, str] = {}
     roots = [
         "/var/lib/flatpak/appstream",
         os.path.expanduser("~/.local/share/flatpak/appstream"),
@@ -41,10 +45,27 @@ def resolve_local_appstream_icon(app_id: str) -> str:
         if not os.path.isdir(root):
             continue
         for size_dir in ("128x128", "64x64"):
-            for match in glob.glob(os.path.join(root, "*", "x86_64", "active", "icons", size_dir, f"{app_id}.png")):
-                if os.path.isfile(match):
-                    return match
-    return ""
+            for icon_dir in glob.glob(os.path.join(root, "*", "x86_64", "active", "icons", size_dir)):
+                if not os.path.isdir(icon_dir):
+                    continue
+                try:
+                    with os.scandir(icon_dir) as it:
+                        for ent in it:
+                            if ent.name.endswith(".png") and ent.is_file():
+                                aid = ent.name[:-4]
+                                if aid not in mapping:
+                                    mapping[aid] = ent.path
+                except OSError:
+                    continue
+    _APPSTREAM_ICON_CACHE = mapping
+    return mapping
+
+
+def resolve_local_appstream_icon(app_id: str) -> str:
+    """Resolve local AppStream cached icon PNG path if available on disk (O(1) cached lookup)."""
+    if not app_id or not validate_app_id(app_id):
+        return ""
+    return _get_appstream_icon_map().get(app_id, "")
 
 CATEGORY_MAP = {
     "Network": "Network",

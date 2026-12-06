@@ -27,16 +27,21 @@ class QueueTask:
     error: str = ""
     reboot_required: bool = False
     logs: list[str] = field(default_factory=list)
+    log_seq: int = 0
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
 
-    def append_log(self, line: str) -> None:
+    def append_log(self, line: str, *, replace_last: bool = False) -> None:
         if not line:
             return
-        self.logs.append(line)
-        if len(self.logs) > 500:
-            del self.logs[: len(self.logs) - 500]
+        if replace_last and self.logs:
+            self.logs[-1] = line
+        else:
+            self.logs.append(line)
+            if len(self.logs) > 500:
+                del self.logs[: len(self.logs) - 500]
+        self.log_seq += 1
 
 
 class TaskContext:
@@ -80,8 +85,8 @@ class TaskContext:
             self.task.message = message
         self._notify_fn(self.task)
 
-    def log(self, line: str) -> None:
-        self.task.append_log(line)
+    def log(self, line: str, *, replace_last: bool = False) -> None:
+        self.task.append_log(line, replace_last=replace_last)
         self._notify_fn(self.task)
 
 

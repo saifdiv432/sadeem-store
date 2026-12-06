@@ -311,14 +311,22 @@ def run_pty_streaming_command(
     except Exception:
         pass
 
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=slave_fd,
-        stderr=slave_fd,
-        close_fds=True,
-        env=proc_env,
-    )
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            close_fds=True,
+            env=proc_env,
+        )
+    except Exception:
+        for fd in (slave_fd, master_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
     os.close(slave_fd)
 
     lines: list[str] = []

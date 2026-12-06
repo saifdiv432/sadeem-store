@@ -27,7 +27,8 @@ _LAYER_RE = re.compile(
     re.IGNORECASE,
 )
 _BARE_FETCH_RE = re.compile(r"Fetching\s+(?:ostree\s+chunk|layer)\s+(\S+)(?:\s*\(([^)]+)\))?", re.IGNORECASE)
-_NEED_RE = re.compile(r"(?:layers|chunks|ostree chunks)\s+needed:\s*(\d+)", re.IGNORECASE)
+_NEED_RE = re.compile(r"(?:layers|chunks|ostree chunks)\s+needed:\s*(\d+)(?:\s*\(([^)]+)\))?", re.IGNORECASE)
+_BRAILLE_PREFIX_RE = re.compile(r"^[\u2800-\u28ff\\|/\-\s]+")
 _RECEIVING_RE = re.compile(r"Receiving\s+(?:objects|delta parts):\s*(\d{1,3})%", re.IGNORECASE)
 _BYTE_RATIO_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(B|kB|KB|KiB|MB|MiB|GB|GiB)\s*/\s*(\d+(?:\.\d+)?)\s*(B|kB|KB|KiB|MB|MiB|GB|GiB)",
@@ -93,6 +94,10 @@ class OstreeProgressTracker:
         self.last_chunk_hash: str = ""
         self.downloaded_bytes: int = 0
         self.total_bytes: int = 0
+        self.total_download_bytes: int = 0
+        self.completed_layer_bytes: int = 0
+        self.active_layer_bytes: int = 0
+        self._active_layer_key: int = 0
         self.speed_mbps: float = 0.0
 
     def _advance(self, new_frac: float, message: Optional[str] = None) -> dict[str, Any]:
@@ -212,23 +217,42 @@ class OstreeProgressTracker:
         m_rec = _RECEIVING_RE.search(clean)
 
         if m_layer:
-            self.current_layer = max(1, int(m_layer.group(1)))
+            new_k = max(1, int(m_layer.group(1)))
+            if new_k > self._active_layer_key and self.active_layer_bytes > 0:
+                self.completed_layer_bytes += self.active_layer_bytes
+                self.active_layer_bytes = 0
+            self.current_layer = new_k
+            self._active_layer_key = new_k
             self.total_layers = max(self.current_layer, int(m_layer.group(2)))
             if m_layer.group(4):
                 self.layer_size_str = m_layer.group(4).strip()
                 sz_m = _SIZE_TOKEN_RE.search(self.layer_size_str)
-                if sz_m and self.total_bytes == 0:
-                    self.total_bytes = _unit_to_bytes(sz_m.group(1), sz_m.group(2))
+                if sz_m:
+                    layer_b = _unit_to_bytes(sz_m.group(1), sz_m.group(2))
+                    self.active_layer_bytes = layer_b
+                    if self.total_bytes == 0:
+                        self.total_bytes = layer_b
         elif m_bare:
             ch = m_bare.group(1)
             if ch != self.last_chunk_hash:
+                if self.active_layer_bytes > 0:
+                    self.completed_layer_bytes += self.active_layer_bytes
+                    self.active_layer_bytes = 0
                 self.last_chunk_hash = ch
                 self.current_layer += 1
+                self._active_layer_key = self.current_layer
             if m_bare.group(2):
                 self.layer_size_str = m_bare.group(2).strip()
+                sz_m = _SIZE_TOKEN_RE.search(self.layer_size_str)
+                if sz_m:
+                    self.active_layer_bytes = _unit_to_bytes(sz_m.group(1), sz_m.group(2))
         elif m_need:
             self.total_layers = max(1, int(m_need.group(1)))
             self.current_layer = max(1, self.current_layer)
+            if m_need.group(2):
+                tot_m = _SIZE_TOKEN_RE.search(m_need.group(2))
+                if tot_m:
+                    self.total_download_bytes = _unit_to_bytes(tot_m.group(1), tot_m.group(2))
 
         is_dl = (
             m_layer is not None
@@ -262,21 +286,36 @@ class OstreeProgressTracker:
         m_pct = _OSTREE_PCT_RE.search(clean)
 
         if total > 0:
-            layer_start = 0.10 + ((k - 1) / total) * 0.62
-            layer_end = 0.10 + (k / total) * 0.62
             is_done = "done" in low or "✔" in clean
-            if is_done:
-                frac = layer_end
-            elif m_ratio and self.total_bytes > 0:
-                ratio_f = max(0.0, min(1.0, self.downloaded_bytes / self.total_bytes))
-                frac = layer_start + ratio_f * (layer_end - layer_start)
-            elif m_pct:
-                pct_f = max(0.0, min(1.0, int(m_pct.group(1)) / 100.0))
-                frac = layer_start + pct_f * (layer_end - layer_start)
+            if is_done and self.active_layer_bytes > 0:
+                self.completed_layer_bytes += self.active_layer_bytes
+                self.active_layer_bytes = 0
+
+            if self.total_download_bytes > 0:
+                if is_done:
+                    eff_bytes = self.completed_layer_bytes
+                elif m_ratio and self.total_bytes > 0:
+                    ratio_f = max(0.0, min(1.0, self.downloaded_bytes / self.total_bytes))
+                    eff_bytes = self.completed_layer_bytes + ratio_f * self.active_layer_bytes
+                elif m_pct:
+                    pct_f = max(0.0, min(1.0, int(m_pct.group(1)) / 100.0))
+                    eff_bytes = self.completed_layer_bytes + pct_f * self.active_layer_bytes
+                else:
+                    eff_bytes = self.completed_layer_bytes
+                frac = 0.05 + min(1.0, eff_bytes / self.total_download_bytes) * 0.70
             else:
-                # Step smoothly inside layer slice on indeterminate chunk ticks
-                step_cap = max(layer_start, layer_end - 0.005)
-                frac = min(step_cap, max(layer_start + 0.01, self.fraction + 0.01))
+                layer_start = 0.05 + ((k - 1) / total) * 0.70
+                layer_end = 0.05 + (k / total) * 0.70
+                if is_done:
+                    frac = layer_end
+                elif m_ratio and self.total_bytes > 0:
+                    ratio_f = max(0.0, min(1.0, self.downloaded_bytes / self.total_bytes))
+                    frac = layer_start + ratio_f * (layer_end - layer_start)
+                elif m_pct:
+                    pct_f = max(0.0, min(1.0, int(m_pct.group(1)) / 100.0))
+                    frac = layer_start + pct_f * (layer_end - layer_start)
+                else:
+                    frac = layer_start
             size_part = f" ({self.layer_size_str})" if self.layer_size_str else ""
             msg = t("updates_stage_fetching_layer", current=k, total=total, size=size_part)
             return self._advance(frac, msg)
@@ -666,10 +705,10 @@ class SystemBackend:
 
         tracker = OstreeProgressTracker()
         task_ctx.set_progress(tracker.fraction, message=tracker.message)
-        last_cr_logged = {"text": ""}
+        last_logged = {"text": ""}
 
         def _on_pty_line(line: str, is_cr: bool) -> None:
-            clean = (line or "").strip()
+            clean = _BRAILLE_PREFIX_RE.sub("", str(line or "")).strip()
             if not clean:
                 return
             upd = tracker.feed_line(clean)
@@ -681,13 +720,24 @@ class SystemBackend:
                     total_bytes=upd["total_bytes"] if upd["total_bytes"] > 0 else None,
                     message=upd["message"],
                 )
-            if not is_cr:
-                last_cr_logged["text"] = ""
-                task_ctx.log(clean)
-            elif clean != last_cr_logged["text"] and (
-                tracker.stage != "downloading" or "%" not in clean
-            ):
-                last_cr_logged["text"] = clean
+            if clean == last_logged["text"]:
+                return
+            if is_cr and tracker.stage == "downloading" and "%" in clean:
+                return
+            prev = last_logged["text"]
+            replace_prev = bool(
+                prev
+                and prev.endswith("...")
+                and clean.startswith(prev)
+                and clean.endswith("done")
+            )
+            last_logged["text"] = clean
+            if replace_prev:
+                try:
+                    task_ctx.log(clean, replace_last=True)
+                except TypeError:
+                    task_ctx.log(clean)
+            else:
                 task_ctx.log(clean)
 
         def _run_once(_attempt: int) -> tuple[int, str]:

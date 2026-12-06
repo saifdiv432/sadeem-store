@@ -1358,5 +1358,37 @@ class TestQueueAndPackaging(unittest.TestCase):
         self.assertEqual(tv.scrolls, 2)
 
 
+
+    def test_v110_byte_weighted_progress_log_seq_and_done_collapse(self):
+        from backends.queue_manager import QueueTask
+        from backends.system_backend import OstreeProgressTracker
+        from ui.updates_page import UpdatesPage
+
+        tr = OstreeProgressTracker()
+        tr.feed_line("Pulling manifest: ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem:45")
+        tr.feed_line("custom layers needed: 17 (813.5 MB)")
+        tr.feed_line("[1/17] Fetching layer f779 (320 bytes)...")
+        tr.feed_line("[1/17] Fetching layer f779 (320 bytes)... done")
+        tr.feed_line("[2/17] Fetching layer de86 (69.8 MB)...")
+        for _ in range(15):
+            tr.feed_line("[2/17] Fetching layer de86 (69.8 MB)...")
+        self.assertLess(tr.fraction, 0.08)  # Must NOT jump to 17% on spinner ticks
+        tr.feed_line("[2/17] Fetching layer de86 (69.8 MB)... done")
+        self.assertAlmostEqual(tr.fraction, 0.11, places=2)
+
+        qt = QueueTask(task_id="t", app_id="sadeem-os-image", title="OS", action="sys_update", backend="system")
+        for i in range(520):
+            qt.append_log(f"line {i}")
+        self.assertEqual(len(qt.logs), 500)
+        self.assertEqual(qt.log_seq, 520)
+
+        cleaned = UpdatesPage._clean_log_lines([
+            "⠋ [1/17] Fetching layer f779 (320 bytes)...",
+            "⠙ [1/17] Fetching layer f779 (320 bytes)...",
+            "[1/17] Fetching layer f779 (320 bytes)... done",
+        ])
+        self.assertEqual(cleaned, ["[1/17] Fetching layer f779 (320 bytes)... done"])
+
+
 if __name__ == "__main__":
     unittest.main()

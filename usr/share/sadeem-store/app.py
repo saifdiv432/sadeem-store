@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Optional
 
 import gi
@@ -40,6 +42,8 @@ from ui.widgets import (
     safe_icon_name,
     show_uninstall_dialog,
 )
+
+from __init__ import __version__
 
 APP_ID = "org.sadeem.Store"
 SHARE_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -85,7 +89,11 @@ def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str,
 
                 items.append(item)
     if items:
-        db.upsert_apps(items)
+        fp_src = json.dumps(catalog, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        cat_fp = hashlib.sha256(fp_src).hexdigest()[:16]
+        if db.get_kv("catalog_fingerprint") != cat_fp or db.count_apps() < len(items):
+            db.upsert_apps(items)
+            db.set_kv("catalog_fingerprint", cat_fp)
     return items
 
 
@@ -160,6 +168,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._built_pages: dict[str, Gtk.Widget] = {}
         self._page_factories: dict[str, Callable[[], Gtk.Widget]] = {}
         self._drivers_scanned = False
+        self._tab_dirty = {"installed": True, "sadeem": True, "categories": True}
+        self._last_updates_auto_check = 0.0
         self._checking_apps = False
         self._checking_sys = False
         self._source_filter = "all"  # all | flatpak | github | distrobox | system
@@ -314,7 +324,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._register_window_actions()
 
         self._page_stack = Gtk.Stack()
-        self._page_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._page_stack.set_transition_type(Gtk.StackTransitionType.NONE)
 
         self._explore_page = ExplorePage(
             on_open_app=self.open_app_details,
@@ -481,15 +491,29 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         if self._nav_view.get_visible_page() != self._browse_nav_page:
             self._nav_view.pop_to_page(self._browse_nav_page)
         self._page_stack.set_visible_child_name(nav_id)
+        if nav_id != "explore":
+            self._explore_page.stop_carousel_timer()
         if nav_id == "updates":
-            self.check_app_updates_async()
-            self.check_system_updates_async()
+            now = time.monotonic()
+            if (now - self._last_updates_auto_check) > 300.0:
+                self._last_updates_auto_check = now
+                self.check_app_updates_async()
+                self.check_system_updates_async()
         elif nav_id == "installed":
-            self._refresh_installed_async()
+            if self._tab_dirty.get("installed", True):
+                self._tab_dirty["installed"] = False
+                # Populate immediately from already-fetched memory state (0ms, no blank flash)
+                self._installed_page.populate(self._build_installed_merged_list())
+                if not self._installed_flatpaks and not self._installed_github:
+                    self._refresh_installed_async()
         elif nav_id == "sadeem":
-            self._refresh_sadeem_async()
+            if self._tab_dirty.get("sadeem", True):
+                self._tab_dirty["sadeem"] = False
+                self._refresh_sadeem_async()
         elif nav_id == "categories":
-            self._refresh_categories_async()
+            if self._tab_dirty.get("categories", True):
+                self._tab_dirty["categories"] = False
+                self._refresh_categories_async()
         elif nav_id == "drivers" and not self._drivers_scanned:
             self._drivers_scanned = True
             self._drivers_page.scan_async()
@@ -628,13 +652,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                     )
                 if self._closing:
                     return
-                self.flatpak.sync_popular_from_api(limit=200)
+                n_pop = self.flatpak.sync_popular_from_api(limit=200)
                 if self._closing:
                     return
-                self._installed_flatpaks = self.flatpak.list_installed()
-                self._installed_github = self.github.list_installed()
-                self._installed_distrobox = self.distrobox.list_installed()
-                if not self._closing:
+                if (n_idx or 0) > 0 or (n_pop or 0) > 0:
                     GLib.idle_add(self._refresh_all_views)
             except Exception:
                 pass
@@ -1304,7 +1325,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             dlg = Adw.AboutDialog(
                 application_name=t("app_title"),
                 application_icon="org.sadeem.Store",
-                version="1.0.4",
+                version=__version__,
                 developer_name="Sadeem OS",
                 license_type=Gtk.License.GPL_3_0,
                 comments=t("about_comments"),
@@ -1316,7 +1337,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 transient_for=self,
                 application_name=t("app_title"),
                 application_icon="org.sadeem.Store",
-                version="1.0.4",
+                version=__version__,
                 developer_name="Sadeem OS",
                 license_type=Gtk.License.GPL_3_0,
                 comments=t("about_comments"),
@@ -1387,7 +1408,7 @@ class SadeemStoreApp(Adw.Application):
                     executor.shutdown(wait=False, cancel_futures=True)
                 except Exception:
                     pass
-        super().do_shutdown()
+        Adw.Application.do_shutdown(self)
 
 
 def main(argv: Optional[list[str]] = None) -> int:

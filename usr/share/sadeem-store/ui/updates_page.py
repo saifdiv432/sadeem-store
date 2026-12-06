@@ -516,7 +516,10 @@ class UpdatesPage(Gtk.ScrolledWindow):
             norm = re.sub(r"^[\u2800-\u28ff\\|/\-\s]+", "", str(ln or "")).strip()
             if not norm or norm == last_norm:
                 continue
-            cleaned.append(norm)
+            if cleaned and cleaned[-1].endswith("...") and norm.startswith(cleaned[-1]) and norm.endswith("done"):
+                cleaned[-1] = norm
+            else:
+                cleaned.append(norm)
             last_norm = norm
         return cleaned[-120:]
 
@@ -564,8 +567,9 @@ class UpdatesPage(Gtk.ScrolledWindow):
                 self._sys_progress_bar.set_fraction(0.0 if is_queued else progress)
                 self._sys_progress_bar.set_text(pct_str)
                 self._sys_stage_lbl.set_text(queued_lbl if is_queued else (message or t("updates_sys_running_desc")))
-                if len(logs) != self._last_sys_log_count:
-                    self._last_sys_log_count = len(logs)
+                log_sig = getattr(task, "log_seq", len(logs))
+                if log_sig != self._last_sys_log_count:
+                    self._last_sys_log_count = log_sig
                     self._update_log_view(self._sys_log_tv, logs)
             else:
                 self._last_sys_log_count = 0
@@ -580,8 +584,9 @@ class UpdatesPage(Gtk.ScrolledWindow):
                 self._apps_progress_bar.set_fraction(0.0 if is_queued else progress)
                 self._apps_progress_bar.set_text(pct_str)
                 self._apps_stage_lbl.set_text(queued_lbl if is_queued else (message or t("updates_apps_running_desc")))
-                if len(logs) != self._last_apps_log_count:
-                    self._last_apps_log_count = len(logs)
+                log_sig = getattr(task, "log_seq", len(logs))
+                if log_sig != self._last_apps_log_count:
+                    self._last_apps_log_count = log_sig
                     self._update_log_view(self._apps_log_tv, logs)
             else:
                 self._last_apps_log_count = 0

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import urllib.request
 from typing import Any, Callable, Optional
@@ -82,7 +84,7 @@ SADEEM_STORE_CSS = """
     padding: 0;
     border-radius: 9999px;
     background-color: alpha(currentColor, 0.25);
-    transition: all 140ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }
 .sadeem-carousel-dot:hover {
     background-color: alpha(currentColor, 0.50);
@@ -263,14 +265,30 @@ def _looks_like_valid_image(data: bytes, url: str) -> bool:
     return True
 
 
+_TEXTURE_CACHE: "OrderedDict[tuple[str, int, int], Any]" = OrderedDict()
+_TEXTURE_CACHE_MAX = 256
+_IMAGE_FETCH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sadeem-img")
+
+
 def _apply_pixbuf_to_widget(path: str, widget: Any, width: int, height: int) -> bool:
-    """Decode local image path and apply it immediately to Gtk.Image or Gtk.Picture."""
+    """Decode local image path (with in-memory Gdk.Texture LRU cache) and apply to widget."""
     try:
-        if width > 0 and height > 0:
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, width, height, True)
+        cache_key = (path, width, height)
+        tex = _TEXTURE_CACHE.get(cache_key)
+        if tex is not None:
+            _TEXTURE_CACHE.move_to_end(cache_key)
         else:
-            pb = GdkPixbuf.Pixbuf.new_from_file(path)
-        tex = Gdk.Texture.new_for_pixbuf(pb)
+            if not path.lower().endswith(".svg") and hasattr(Gdk.Texture, "new_from_filename"):
+                tex = Gdk.Texture.new_from_filename(path)
+            else:
+                if width > 0 and height > 0:
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, width, height, True)
+                else:
+                    pb = GdkPixbuf.Pixbuf.new_from_file(path)
+                tex = Gdk.Texture.new_for_pixbuf(pb)
+            _TEXTURE_CACHE[cache_key] = tex
+            if len(_TEXTURE_CACHE) > _TEXTURE_CACHE_MAX:
+                _TEXTURE_CACHE.popitem(last=False)
         if hasattr(widget, "set_from_paintable"):
             widget.set_from_paintable(tex)
             if hasattr(widget, "set_pixel_size") and max(width, height) > 0:
@@ -344,7 +362,7 @@ def fetch_image_async(
                 except Exception:
                     pass
 
-    threading.Thread(target=_worker, daemon=True).start()
+    _IMAGE_FETCH_POOL.submit(_worker)
     return cache_path
 
 
