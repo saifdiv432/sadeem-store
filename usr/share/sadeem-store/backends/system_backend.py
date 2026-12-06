@@ -723,13 +723,20 @@ class SystemBackend:
             if clean == last_logged["text"]:
                 return
             now_t = time.monotonic()
-            if is_cr and last_logged["is_cr"] and (now_t - last_logged["ts"]) < 0.25:
-                return
             prev = last_logged["text"]
+            prev_is_done = bool(prev and prev.endswith("done"))
+            if (
+                is_cr
+                and last_logged["is_cr"]
+                and not prev_is_done
+                and ("%" in clean)
+                and (now_t - last_logged["ts"]) < 0.25
+            ):
+                return
             replace_prev = bool(
-                (is_cr and last_logged["is_cr"])
+                (is_cr and last_logged["is_cr"] and not prev_is_done)
                 or (prev and prev.endswith("...") and clean.startswith(prev) and clean.endswith("done"))
-                or (not is_cr and last_logged["is_cr"] and prev and clean.endswith("done"))
+                or (not is_cr and last_logged["is_cr"] and not prev_is_done and prev and clean.endswith("done"))
             )
             last_logged["text"] = clean
             last_logged["is_cr"] = is_cr
