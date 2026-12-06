@@ -531,9 +531,26 @@ class UpdatesPage(Gtk.ScrolledWindow):
         tv._sadeem_last_log_text = new_text
         buf = tv.get_buffer()
         buf.set_text(new_text)
+        def _scroll_bottom() -> bool:
+            try:
+                parent = tv.get_parent() if hasattr(tv, "get_parent") else None
+                vadj = parent.get_vadjustment() if (parent is not None and hasattr(parent, "get_vadjustment")) else None
+                if vadj is not None:
+                    vadj.set_value(max(0.0, vadj.get_upper() - vadj.get_page_size()))
+                else:
+                    end_iter = buf.get_end_iter()
+                    tv.scroll_to_iter(end_iter, 0.0, False, 0.0, 1.0)
+            except Exception:
+                pass
+            return False
+
         try:
             end_iter = buf.get_end_iter()
             tv.scroll_to_iter(end_iter, 0.0, False, 0.0, 1.0)
+        except Exception:
+            pass
+        try:
+            GLib.idle_add(_scroll_bottom)
         except Exception:
             pass
 

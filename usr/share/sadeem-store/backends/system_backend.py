@@ -705,7 +705,7 @@ class SystemBackend:
 
         tracker = OstreeProgressTracker()
         task_ctx.set_progress(tracker.fraction, message=tracker.message)
-        last_logged = {"text": ""}
+        last_logged = {"text": "", "is_cr": False, "ts": 0.0}
 
         def _on_pty_line(line: str, is_cr: bool) -> None:
             clean = _BRAILLE_PREFIX_RE.sub("", str(line or "")).strip()
@@ -722,16 +722,18 @@ class SystemBackend:
                 )
             if clean == last_logged["text"]:
                 return
-            if is_cr and tracker.stage == "downloading" and "%" in clean:
+            now_t = time.monotonic()
+            if is_cr and last_logged["is_cr"] and (now_t - last_logged["ts"]) < 0.25:
                 return
             prev = last_logged["text"]
             replace_prev = bool(
-                prev
-                and prev.endswith("...")
-                and clean.startswith(prev)
-                and clean.endswith("done")
+                (is_cr and last_logged["is_cr"])
+                or (prev and prev.endswith("...") and clean.startswith(prev) and clean.endswith("done"))
+                or (not is_cr and last_logged["is_cr"] and prev and clean.endswith("done"))
             )
             last_logged["text"] = clean
+            last_logged["is_cr"] = is_cr
+            last_logged["ts"] = now_t
             if replace_prev:
                 try:
                     task_ctx.log(clean, replace_last=True)
