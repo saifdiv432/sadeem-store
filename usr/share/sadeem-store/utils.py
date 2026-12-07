@@ -214,11 +214,22 @@ def run_streaming_command(
     on_line: Optional[Callable[[str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     env: Optional[dict[str, str]] = None,
+    use_pty: bool = False,
 ) -> tuple[int, str]:
     """
     Run a command safely without shell=True or preexec_fn.
     Merges stderr into stdout (stderr=subprocess.STDOUT) so no pipe is ever left undrained.
+    When use_pty=True, delegates to run_pty_streaming_command for live unbuffered output.
     """
+    if use_pty:
+        pty_cb = (lambda ln, _cr: on_line(ln)) if on_line is not None else None
+        return run_pty_streaming_command(
+            argv,
+            on_line=pty_cb,
+            cancel_event=cancel_event,
+            env=env,
+        )
+
     proc_env = os.environ.copy()
     proc_env.setdefault("LC_ALL", "C.UTF-8")
     if env:

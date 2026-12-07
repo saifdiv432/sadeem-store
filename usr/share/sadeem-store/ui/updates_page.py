@@ -55,6 +55,10 @@ class UpdatesPage(Gtk.ScrolledWindow):
         self._app_updates: list[dict[str, Any]] = []
         self._last_sys_log_count = 0
         self._last_apps_log_count = 0
+        self._sys_keep_log_visible = False
+        self._apps_keep_log_visible = False
+        self._active_sys_task_id: Optional[str] = None
+        self._active_apps_task_id: Optional[str] = None
 
         clamp = Adw.Clamp()
         clamp.set_maximum_size(1060)
@@ -313,7 +317,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
     def _apply_apps_button_state(self) -> None:
         running = self._apps_state == "running"
         available = self._apps_state == "available"
-        self._apps_progress_box.set_visible(running)
+        self._apps_progress_box.set_visible(running or self._apps_keep_log_visible)
         self._apps_cancel_btn.set_visible(running)
         self._apps_primary_btn.set_visible(not running)
         self._apps_primary_btn.set_sensitive(True)
@@ -329,7 +333,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
         available = self._sys_state == "available"
         reboot_ready = self._sys_state == "reboot_ready"
 
-        self._sys_progress_box.set_visible(running)
+        self._sys_progress_box.set_visible(running or self._sys_keep_log_visible)
         self._sys_cancel_btn.set_visible(running)
         self._sys_reboot_btn.set_visible(reboot_ready and not running)
         self._sys_primary_btn.set_visible((not running) and (not reboot_ready))
@@ -470,10 +474,12 @@ class UpdatesPage(Gtk.ScrolledWindow):
         self._app_updates = list(updates or [])
         if app_task_active:
             self._apps_state = "running"
-        elif self._app_updates:
-            self._apps_state = "available"
         else:
-            self._apps_state = "idle"
+            self._apps_keep_log_visible = False
+            if self._app_updates:
+                self._apps_state = "available"
+            else:
+                self._apps_state = "idle"
         self._render_apps_rows(initial=False)
         self._apply_apps_button_state()
 
@@ -486,12 +492,14 @@ class UpdatesPage(Gtk.ScrolledWindow):
 
         if sys_task_active:
             self._sys_state = "running"
-        elif guard == "pending_reboot":
-            self._sys_state = "reboot_ready"
-        elif guard == "ready" and self._sys_info.get("has_updates"):
-            self._sys_state = "available"
         else:
-            self._sys_state = "idle"
+            self._sys_keep_log_visible = False
+            if guard == "pending_reboot":
+                self._sys_state = "reboot_ready"
+            elif guard == "ready" and self._sys_info.get("has_updates"):
+                self._sys_state = "available"
+            else:
+                self._sys_state = "idle"
 
         self._reboot_banner.set_revealed(self._sys_state == "reboot_ready")
         if booted.get("version"):
@@ -563,11 +571,13 @@ class UpdatesPage(Gtk.ScrolledWindow):
         """Update inline progress bar, percentage, stage description, and live log from QueueTask."""
         if task is None:
             return
+        task_id = str(getattr(task, "task_id", "") or "")
         app_id = str(getattr(task, "app_id", "") or "")
         action = str(getattr(task, "action", "") or "")
         status = str(getattr(task, "status", "") or "")
         progress = max(0.0, min(1.0, float(getattr(task, "progress", 0.0) or 0.0)))
         message = str(getattr(task, "message", "") or "").strip()
+        error = str(getattr(task, "error", "") or "").strip()
         logs = list(getattr(task, "logs", []) or [])
         is_active = status in ("queued", "running", "retrying")
         is_queued = status == "queued"
@@ -579,6 +589,13 @@ class UpdatesPage(Gtk.ScrolledWindow):
 
         if app_id == "sadeem-os-image" or action == "sys_update":
             if is_active:
+                if task_id and task_id != self._active_sys_task_id:
+                    self._active_sys_task_id = task_id
+                    self._last_sys_log_count = 0
+                    self._sys_log_tv._sadeem_last_log_text = ""
+                    self._sys_log_tv.get_buffer().set_text("")
+                    self._sys_log_exp.set_expanded(False)
+                self._sys_keep_log_visible = False
                 self._sys_state = "running"
                 self._apply_sys_button_state()
                 self._sys_progress_bar.set_fraction(0.0 if is_queued else progress)
@@ -589,12 +606,40 @@ class UpdatesPage(Gtk.ScrolledWindow):
                     self._last_sys_log_count = log_sig
                     self._update_log_view(self._sys_log_tv, logs)
             else:
-                self._last_sys_log_count = 0
-                if status in ("cancelled", "failed") and self._sys_state == "running":
+                log_sig = getattr(task, "log_seq", len(logs))
+                if logs and log_sig != self._last_sys_log_count:
+                    self._last_sys_log_count = log_sig
+                    self._update_log_view(self._sys_log_tv, logs)
+                if status in ("cancelled", "failed"):
+                    self._sys_keep_log_visible = True
+                    err_detail = error or message or status
+                    fail_msg = (
+                        t("updates_sys_cancelled")
+                        if status == "cancelled"
+                        else t("updates_sys_failed", detail=err_detail)
+                    )
+                    self._sys_stage_lbl.set_text(fail_msg)
+                    self._sys_progress_bar.set_text(
+                        t("queue_status_cancelled") if status == "cancelled" else t("queue_status_failed")
+                    )
+                    self._sys_log_exp.set_expanded(True)
                     self._sys_state = "available" if self._sys_info.get("has_updates") else "idle"
                     self._apply_sys_button_state()
+                elif status == "done":
+                    self._sys_keep_log_visible = False
+                    self._last_sys_log_count = 0
+                    if self._sys_state == "running":
+                        self._sys_state = "available" if self._sys_info.get("has_updates") else "idle"
+                        self._apply_sys_button_state()
         elif action == "update" and app_id:
             if is_active:
+                if task_id and task_id != self._active_apps_task_id:
+                    self._active_apps_task_id = task_id
+                    self._last_apps_log_count = 0
+                    self._apps_log_tv._sadeem_last_log_text = ""
+                    self._apps_log_tv.get_buffer().set_text("")
+                    self._apps_log_exp.set_expanded(False)
+                self._apps_keep_log_visible = False
                 self._apps_state = "running"
                 self._apply_apps_button_state()
                 self._sync_app_row_buttons()
@@ -606,8 +651,30 @@ class UpdatesPage(Gtk.ScrolledWindow):
                     self._last_apps_log_count = log_sig
                     self._update_log_view(self._apps_log_tv, logs)
             else:
-                self._last_apps_log_count = 0
-                if status in ("done", "cancelled", "failed") and self._apps_state == "running":
+                log_sig = getattr(task, "log_seq", len(logs))
+                if logs and log_sig != self._last_apps_log_count:
+                    self._last_apps_log_count = log_sig
+                    self._update_log_view(self._apps_log_tv, logs)
+                if status in ("cancelled", "failed"):
+                    self._apps_keep_log_visible = True
+                    err_detail = error or message
+                    fail_msg = (
+                        t("queue_status_cancelled")
+                        if status == "cancelled"
+                        else (f"{t('queue_status_failed')}: {err_detail}" if err_detail else t("queue_status_failed"))
+                    )
+                    self._apps_stage_lbl.set_text(fail_msg)
+                    self._apps_progress_bar.set_text(
+                        t("queue_status_cancelled") if status == "cancelled" else t("queue_status_failed")
+                    )
+                    self._apps_log_exp.set_expanded(True)
                     self._apps_state = "available" if self._app_updates else "idle"
                     self._apply_apps_button_state()
                     self._sync_app_row_buttons()
+                elif status == "done":
+                    self._apps_keep_log_visible = False
+                    self._last_apps_log_count = 0
+                    if self._apps_state == "running":
+                        self._apps_state = "available" if self._app_updates else "idle"
+                        self._apply_apps_button_state()
+                        self._sync_app_row_buttons()

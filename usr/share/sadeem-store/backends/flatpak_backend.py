@@ -19,6 +19,7 @@ from db import StoreDB
 from utils import (
     USER_AGENT,
     run_command_with_network_retry,
+    run_pty_streaming_command,
     run_streaming_command,
     validate_app_id,
     wait_for_network_recovery,
@@ -825,23 +826,31 @@ class FlatpakBackend:
 
     def _run_flatpak_task(self, argv: list[str], task_ctx: Any) -> tuple[int, str]:
         def _run_once(_attempt: int) -> tuple[int, str]:
-            step_state = {"steps": 0, "seen_pct": False}
+            step_state = {"steps": 0, "seen_pct": False, "last_cr": False}
 
-            def _on_line(line: str) -> None:
-                task_ctx.log(line)
-                frac, speed = parse_flatpak_progress_line(line)
+            def _on_line(line: str, is_cr: bool = False) -> None:
+                clean = (line or "").strip()
+                if not clean:
+                    return
+                replace_prev = bool(is_cr and step_state["last_cr"])
+                step_state["last_cr"] = is_cr
+                try:
+                    task_ctx.log(clean, replace_last=replace_prev)
+                except TypeError:
+                    task_ctx.log(clean)
+                frac, speed = parse_flatpak_progress_line(clean)
                 if frac is not None or speed is not None:
                     if frac is not None:
                         step_state["seen_pct"] = True
                     task_ctx.set_progress(frac, speed_mbps=speed)
                 elif not step_state["seen_pct"]:
-                    low = line.strip().lower()
+                    low = clean.lower()
                     if low.startswith(("updating ", "installing ", "downloading ", "uninstalling ")):
                         step_state["steps"] += 1
                         est = min(0.92, 0.14 * step_state["steps"])
                         task_ctx.set_progress(est)
 
-            rc, out = run_streaming_command(argv, on_line=_on_line, cancel_event=task_ctx.cancel_event, use_pty=True)
+            rc, out = run_pty_streaming_command(argv, on_line=_on_line, cancel_event=task_ctx.cancel_event)
             if rc == 0:
                 task_ctx.set_progress(1.0)
             return rc, out

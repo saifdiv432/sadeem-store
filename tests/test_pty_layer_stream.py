@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
+from pathlib import Path
 import json
-import os
 import subprocess
 import sys
 import unittest
 
-sys.path.insert(0, os.path.abspath("usr/share/sadeem-store"))
+SHARE_DIR = str(Path(__file__).resolve().parent.parent / "usr" / "share" / "sadeem-store")
+if SHARE_DIR not in sys.path:
+    sys.path.insert(0, SHARE_DIR)
 
 from backends.queue_manager import QueueTask, TaskContext
 from backends.system_backend import SystemBackend

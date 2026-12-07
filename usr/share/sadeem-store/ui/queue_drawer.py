@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import gi
 
@@ -23,6 +23,7 @@ class QueuePopover(Gtk.Popover):
     def __init__(self, queue_mgr: QueueManager) -> None:
         super().__init__()
         self.queue_mgr = queue_mgr
+        self._task_widgets: dict[str, dict[str, Any]] = {}
         self.set_size_request(460, -1)
 
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -88,12 +89,6 @@ class QueuePopover(Gtk.Popover):
             self.refresh()
 
     def refresh(self) -> None:
-        child = self._list_box.get_first_child()
-        while child is not None:
-            nxt = child.get_next_sibling()
-            self._list_box.remove(child)
-            child = nxt
-
         tasks = self.queue_mgr.list_tasks()
         has_tasks = bool(tasks)
         self._empty_box.set_visible(not has_tasks)
@@ -102,54 +97,27 @@ class QueuePopover(Gtk.Popover):
             any(tk.status in ("done", "failed", "cancelled") for tk in tasks)
         )
 
+        active_ids = {tk.task_id for tk in tasks}
+        for tid in list(self._task_widgets.keys()):
+            if tid not in active_ids:
+                entry = self._task_widgets.pop(tid)
+                self._list_box.remove(entry["card"])
+
+        prev_card: Optional[Gtk.Widget] = None
         for task in tasks:
-            self._list_box.append(self._build_task_card(task))
+            entry = self._task_widgets.get(task.task_id)
+            if entry is None:
+                entry = self._build_task_card_entry(task)
+                self._task_widgets[task.task_id] = entry
+                self._list_box.insert_child_after(entry["card"], prev_card)
+            else:
+                self._update_task_card_entry(entry, task)
+                self._list_box.reorder_child_after(entry["card"], prev_card)
+            prev_card = entry["card"]
 
-    def _build_task_card(self, task: QueueTask) -> Gtk.Box:
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        card.add_css_class("sadeem-app-card")
-
-        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        title_lbl = Gtk.Label(label=task.title, xalign=0)
-        title_lbl.add_css_class("heading")
-        title_lbl.set_hexpand(True)
-        title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        top.append(title_lbl)
-
-        status_map = {
-            "queued": t("queue_status_queued"),
-            "running": t("queue_status_running"),
-            "retrying": t("queue_status_retrying"),
-            "done": t("queue_status_done"),
-            "failed": t("queue_status_failed"),
-            "cancelled": t("queue_status_cancelled"),
-        }
-        status_lbl = Gtk.Label(label=status_map.get(task.status, task.status))
-        status_lbl.add_css_class("sadeem-pill-badge")
-        if task.status == "done":
-            status_lbl.add_css_class("sadeem-state-installed")
-        elif task.status in ("failed", "cancelled"):
-            status_lbl.add_css_class("sadeem-source-system")
-        else:
-            status_lbl.add_css_class("sadeem-source-flatpak")
-        top.append(status_lbl)
-
-        if task.status in ("queued", "running", "retrying"):
-            cancel_btn = Gtk.Button(
-                icon_name=safe_icon_name(["process-stop-symbolic", "window-close-symbolic"])
-            )
-            cancel_btn.add_css_class("flat")
-            cancel_btn.set_tooltip_text(t("btn_cancel"))
-            cancel_btn.connect("clicked", lambda _b, tid=task.task_id: self.queue_mgr.cancel_task(tid))
-            top.append(cancel_btn)
-
-        card.append(top)
-
-        pbar = Gtk.ProgressBar()
-        pbar.set_fraction(task.progress if task.status != "done" else 1.0)
-        card.append(pbar)
-
-        stats_parts: list[str] = [f"{int(task.progress * 100)}%"]
+    @staticmethod
+    def _format_task_stats(task: QueueTask) -> str:
+        stats_parts: list[str] = [f"{int(round(task.progress * 100))}%"]
         if task.message:
             stats_parts.append(task.message)
         if task.speed_mbps > 0:
@@ -160,27 +128,111 @@ class QueuePopover(Gtk.Popover):
             stats_parts.append(format_bytes(task.downloaded_bytes))
         if task.error:
             stats_parts.append(task.error)
+        return "  •  ".join(stats_parts)
 
-        stats_lbl = Gtk.Label(label="  •  ".join(stats_parts), xalign=0)
+    @staticmethod
+    def _apply_status_badge(status_lbl: Gtk.Label, status: str) -> None:
+        status_map = {
+            "queued": t("queue_status_queued"),
+            "running": t("queue_status_running"),
+            "retrying": t("queue_status_retrying"),
+            "done": t("queue_status_done"),
+            "failed": t("queue_status_failed"),
+            "cancelled": t("queue_status_cancelled"),
+        }
+        status_lbl.set_text(status_map.get(status, status))
+        for cls in ("sadeem-state-installed", "sadeem-source-system", "sadeem-source-flatpak"):
+            status_lbl.remove_css_class(cls)
+        if status == "done":
+            status_lbl.add_css_class("sadeem-state-installed")
+        elif status in ("failed", "cancelled"):
+            status_lbl.add_css_class("sadeem-source-system")
+        else:
+            status_lbl.add_css_class("sadeem-source-flatpak")
+
+    def _build_task_card_entry(self, task: QueueTask) -> dict[str, Any]:
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.add_css_class("sadeem-app-card")
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_lbl = Gtk.Label(label=task.title, xalign=0)
+        title_lbl.add_css_class("heading")
+        title_lbl.set_hexpand(True)
+        title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        top.append(title_lbl)
+
+        status_lbl = Gtk.Label()
+        status_lbl.add_css_class("sadeem-pill-badge")
+        top.append(status_lbl)
+
+        cancel_btn = Gtk.Button(
+            icon_name=safe_icon_name(["process-stop-symbolic", "window-close-symbolic"])
+        )
+        cancel_btn.add_css_class("flat")
+        cancel_btn.set_tooltip_text(t("btn_cancel"))
+        cancel_btn.connect("clicked", lambda _b, tid=task.task_id: self.queue_mgr.cancel_task(tid))
+        top.append(cancel_btn)
+
+        card.append(top)
+
+        pbar = Gtk.ProgressBar()
+        card.append(pbar)
+
+        stats_lbl = Gtk.Label(xalign=0)
         stats_lbl.add_css_class("caption")
         stats_lbl.add_css_class("dim-label")
         stats_lbl.set_wrap(True)
         card.append(stats_lbl)
 
-        if task.logs:
-            exp = Gtk.Expander(label=t("queue_show_log"))
-            tv = Gtk.TextView()
-            tv.set_editable(False)
-            tv.set_monospace(True)
-            tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-            tv.get_buffer().set_text("\n".join(task.logs[-80:]))
-            sc = Gtk.ScrolledWindow()
-            sc.set_min_content_height(100)
-            sc.set_child(tv)
-            exp.set_child(sc)
-            card.append(exp)
+        exp = Gtk.Expander(label=t("queue_show_log"))
+        tv = Gtk.TextView()
+        tv.set_editable(False)
+        tv.set_monospace(True)
+        tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        sc = Gtk.ScrolledWindow()
+        sc.set_min_content_height(100)
+        sc.set_child(tv)
+        exp.set_child(sc)
+        exp.set_visible(False)
+        card.append(exp)
 
-        return card
+        entry: dict[str, Any] = {
+            "card": card,
+            "title_lbl": title_lbl,
+            "status_lbl": status_lbl,
+            "cancel_btn": cancel_btn,
+            "pbar": pbar,
+            "stats_lbl": stats_lbl,
+            "exp": exp,
+            "tv": tv,
+            "last_log_seq": -1,
+            "last_log_text": "",
+        }
+        self._update_task_card_entry(entry, task)
+        return entry
+
+    def _update_task_card_entry(self, entry: dict[str, Any], task: QueueTask) -> None:
+        if entry["title_lbl"].get_text() != task.title:
+            entry["title_lbl"].set_text(task.title)
+        self._apply_status_badge(entry["status_lbl"], task.status)
+        entry["cancel_btn"].set_visible(task.status in ("queued", "running", "retrying"))
+        entry["pbar"].set_fraction(task.progress if task.status != "done" else 1.0)
+        entry["stats_lbl"].set_text(self._format_task_stats(task))
+
+        logs = list(task.logs or [])
+        has_logs = bool(logs)
+        entry["exp"].set_visible(has_logs)
+        if has_logs:
+            log_sig = getattr(task, "log_seq", len(logs))
+            if log_sig != entry["last_log_seq"]:
+                entry["last_log_seq"] = log_sig
+                log_text = "\n".join(logs[-80:])
+                if log_text != entry["last_log_text"]:
+                    entry["last_log_text"] = log_text
+                    entry["tv"].get_buffer().set_text(log_text)
+
+    def _build_task_card(self, task: QueueTask) -> Gtk.Box:
+        return self._build_task_card_entry(task)["card"]
 
 
 # Keep QueueDrawer alias for backward compatibility

@@ -169,7 +169,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._page_factories: dict[str, Callable[[], Gtk.Widget]] = {}
         self._drivers_scanned = False
         self._tab_dirty = {"installed": True, "sadeem": True, "categories": True}
-        self._last_updates_auto_check = 0.0
+        self._last_updates_auto_check: Optional[float] = None
         self._checking_apps = False
         self._checking_sys = False
         self._source_filter = "all"  # all | flatpak | github | distrobox | system
@@ -485,6 +485,11 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         else:
             self._activate_nav(norm)
 
+    def _should_auto_check_updates(self, now: Optional[float] = None) -> bool:
+        """Return True on first visit (including <5m uptime) or after 300s since last successful check."""
+        cur = time.monotonic() if now is None else now
+        return self._last_updates_auto_check is None or (cur - self._last_updates_auto_check) > 300.0
+
     def _activate_nav(self, nav_id: str) -> None:
         self._active_nav = nav_id
         self._ensure_page(nav_id)
@@ -494,9 +499,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         if nav_id != "explore":
             self._explore_page.stop_carousel_timer()
         if nav_id == "updates":
-            now = time.monotonic()
-            if (now - self._last_updates_auto_check) > 300.0:
-                self._last_updates_auto_check = now
+            if self._should_auto_check_updates():
                 self.check_app_updates_async()
                 self.check_system_updates_async()
         elif nav_id == "installed":
@@ -1058,9 +1061,9 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             return self.flatpak.update_app(aid, ctx)
 
         def _done(task: QueueTask) -> None:
-            self._refresh_installed_async()
-            self.check_app_updates_async()
             if task.status == "done":
+                self._refresh_installed_async()
+                self.check_app_updates_async()
                 self._show_toast(t("toast_updated", name=name))
 
         self.queue_mgr.enqueue(
@@ -1083,7 +1086,11 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 action="update",
                 backend="flatpak",
                 runner=lambda ctx: self.flatpak.update_app(None, ctx),
-                on_done=lambda _t: (self._refresh_installed_async(), self.check_app_updates_async()),
+                on_done=lambda tk: (
+                    (self._refresh_installed_async(), self.check_app_updates_async())
+                    if tk.status == "done"
+                    else None
+                ),
             )
         for u in other_updates:
             self.update_single_app(u)
@@ -1201,9 +1208,25 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             self._updates_page.set_system_checking(True)
 
         def _worker() -> None:
+            active = False
             try:
-                self._sys_status = self.system.check_updates()
+                status = self.system.check_updates()
+                self._sys_status = status
+                if status.get("checked") and not status.get("check_error"):
+                    self._last_updates_auto_check = time.monotonic()
                 active = self.queue_mgr.has_active_app("sadeem-os-image")
+            except Exception as exc:
+                self._sys_status = {
+                    "guard": "ready",
+                    "booted": {},
+                    "ostree_available": False,
+                    "ostree_target_version": "",
+                    "changelog": [],
+                    "firmware_updates": [],
+                    "has_updates": False,
+                    "check_error": str(exc),
+                    "checked": False,
+                }
             finally:
                 self._checking_sys = False
             if not self._closing:
@@ -1220,9 +1243,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
     def start_system_update(self) -> None:
         def _done(task: QueueTask) -> None:
-            self.check_system_updates_async()
-            if task.status == "done" and task.reboot_required:
-                self.prompt_reboot()
+            if task.status == "done":
+                self.check_system_updates_async()
+                if task.reboot_required:
+                    self.prompt_reboot()
 
         task = self.queue_mgr.enqueue(
             app_id="sadeem-os-image",

@@ -354,6 +354,9 @@ class SystemBackend:
     def _run_sync(self, argv: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
         if self._cmd_runner is not None:
             return self._cmd_runner(argv, timeout)
+        proc_env = os.environ.copy()
+        proc_env["LC_ALL"] = "C.UTF-8"
+        proc_env.pop("LANGUAGE", None)
         return subprocess.run(
             argv,
             stdin=subprocess.DEVNULL,
@@ -361,6 +364,7 @@ class SystemBackend:
             text=True,
             timeout=timeout,
             check=False,
+            env=proc_env,
         )
 
     def has_rpm_ostree(self) -> bool:
@@ -665,9 +669,15 @@ class SystemBackend:
 
         if self.has_fwupdmgr():
             try:
+                try:
+                    self._run_sync(["fwupdmgr", "refresh"], 25)
+                except Exception:
+                    pass
                 res_fw = self._run_sync(["fwupdmgr", "get-updates", "--json"], 20)
-                if res_fw.returncode == 0 and res_fw.stdout.strip():
-                    fw_data = json.loads(res_fw.stdout)
+                raw_fw = (res_fw.stdout or "").strip()
+                json_idx = raw_fw.find("{")
+                if res_fw.returncode == 0 and json_idx != -1:
+                    fw_data = json.loads(raw_fw[json_idx:])
                     for dev in fw_data.get("Devices") or []:
                         releases = dev.get("Releases") or []
                         if releases:
@@ -785,19 +795,26 @@ class SystemBackend:
         reboot_needed = self.has_pending_reboot() or ("changes queued for next boot" in out.lower())
 
         if self.has_fwupdmgr() and not task_ctx.is_cancelled():
-            if shutil.which("fwupdmgr") is not None:
-                task_ctx.set_progress(max(tracker.fraction, 0.97), message=t("updates_stage_firmware"))
-                task_ctx.log(t("updates_stage_firmware"))
+            task_ctx.set_progress(max(tracker.fraction, 0.97), message=t("updates_stage_firmware"))
+            task_ctx.log(t("updates_stage_firmware"))
+            if self._cmd_runner is not None:
+                res_fw = self._run_sync(["fwupdmgr", "update", "-y", "--no-reboot-check"], 60)
+                fw_out = ((res_fw.stdout or "") + "\n" + (res_fw.stderr or "")).strip()
+                if res_fw.returncode not in (0, 2):
+                    err_fw = fw_out.splitlines()[-1].strip() if fw_out else f"fwupdmgr exit {res_fw.returncode}"
+                    raise RuntimeError(t("updates_sys_failed", detail=err_fw))
+                if res_fw.returncode == 0 and "successfully installed" in (res_fw.stdout or "").lower():
+                    reboot_needed = True
+            elif shutil.which("fwupdmgr") is not None:
                 rc_fw, out_fw = run_streaming_command(
                     ["fwupdmgr", "update", "-y", "--no-reboot-check"],
                     on_line=task_ctx.log,
                     cancel_event=task_ctx.cancel_event,
                 )
+                if rc_fw not in (0, 2):
+                    err_fw = out_fw.splitlines()[-1].strip() if out_fw.strip() else f"fwupdmgr exit {rc_fw}"
+                    raise RuntimeError(t("updates_sys_failed", detail=err_fw))
                 if rc_fw == 0 and "successfully installed" in out_fw.lower():
-                    reboot_needed = True
-            elif self._cmd_runner is not None:
-                res_fw = self._run_sync(["fwupdmgr", "update", "-y", "--no-reboot-check"], 60)
-                if res_fw.returncode == 0 and "successfully installed" in (res_fw.stdout or "").lower():
                     reboot_needed = True
 
         done_msg = t("updates_stage_complete") if reboot_needed else t("updates_sys_none")
@@ -914,44 +931,46 @@ def build_store_notification_command(title: str, body: str) -> list[str]:
     ]
 
 
+_DETACHED_NOTIFY_SCRIPT = (
+    "import json, subprocess, sys\n"
+    "cfg = json.loads(sys.argv[1])\n"
+    "proc = subprocess.Popen(cfg['cmd'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)\n"
+    "try:\n"
+    "    out, _ = proc.communicate(timeout=300)\n"
+    "except subprocess.TimeoutExpired:\n"
+    "    proc.kill()\n"
+    "    proc.wait()\n"
+    "    out = ''\n"
+    "if (out or '').strip() == 'default':\n"
+    "    subprocess.Popen(cfg['target'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+)
+
+
+def _resolve_store_launch_command() -> list[str]:
+    if os.path.exists("/usr/bin/sadeem-store"):
+        return ["/usr/bin/sadeem-store", "--tab=updates"]
+    found = shutil.which("sadeem-store")
+    if found:
+        return [found, "--tab=updates"]
+    return [sys.executable, os.path.realpath(sys.argv[0]), "--tab=updates"]
+
+
 def send_store_notification(title: str, body: str) -> bool:
     """Send desktop notification attributed to org.sadeem.Store that opens --tab=updates."""
     if not shutil.which("notify-send"):
         return False
     try:
         cmd = build_store_notification_command(title, body)
-        proc = subprocess.Popen(
-            cmd,
+        target_cmd = _resolve_store_launch_command()
+        payload = json.dumps({"cmd": cmd, "target": target_cmd})
+        subprocess.Popen(
+            [sys.executable, "-c", _DETACHED_NOTIFY_SCRIPT, payload],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            text=True,
+            close_fds=True,
+            start_new_session=True,
         )
-
-        def _wait_for_click() -> None:
-            try:
-                out, _ = proc.communicate(timeout=300)
-                if out and out.strip() == "default":
-                    target_cmd = (
-                        ["/usr/bin/sadeem-store", "--tab=updates"]
-                        if os.path.exists("/usr/bin/sadeem-store")
-                        else (
-                            ["sadeem-store", "--tab=updates"]
-                            if shutil.which("sadeem-store")
-                            else [sys.executable, sys.argv[0], "--tab=updates"]
-                        )
-                    )
-                    subprocess.Popen(
-                        target_cmd,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-            except Exception:
-                pass
-
-        threading.Thread(target=_wait_for_click, daemon=True).start()
         return True
     except Exception:
         return False

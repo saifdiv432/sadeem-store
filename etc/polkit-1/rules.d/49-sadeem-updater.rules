@@ -7,6 +7,18 @@ polkit.addRule(function(action, subject) {
         subject.isInGroup("wheel")) {
         return polkit.Result.YES;
     }
+    if ((action.id == "org.freedesktop.fwupd.refresh-remote" ||
+         action.id == "org.freedesktop.fwupd.update-internal" ||
+         action.id == "org.freedesktop.fwupd.update-internal-trusted" ||
+         action.id == "org.freedesktop.fwupd.update-hotplug" ||
+         action.id == "org.freedesktop.fwupd.update-hotplug-trusted" ||
+         action.id == "org.freedesktop.fwupd.verify-update" ||
+         action.id == "org.freedesktop.fwupd.device-activate") &&
+        subject.local &&
+        subject.active &&
+        subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
     if ((action.id == "org.freedesktop.systemd1.manage-units" ||
          action.id == "org.freedesktop.systemd1.manage-unit-files") &&
         action.lookup("unit") == "sadeem-flatpak-setup.service" &&

@@ -1390,5 +1390,447 @@ class TestQueueAndPackaging(unittest.TestCase):
         self.assertEqual(cleaned, ["[1/17] Fetching layer f779 (320 bytes)... done"])
 
 
+class TestPhase1CriticalFixes(unittest.TestCase):
+    def test_flatpak_task_pty_streaming_and_use_pty_support(self):
+        from utils import run_streaming_command
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "store.db"))
+            try:
+                fp = FlatpakBackend(db)
+                task = QueueTask(
+                    task_id="fp-1",
+                    app_id="org.example.App",
+                    title="Example",
+                    action="update",
+                    backend="flatpak",
+                )
+                ctx = TaskContext(task, lambda _t: None)
+                script = (
+                    "import sys; "
+                    "sys.stdout.write('Updating org.example.App\\n'); "
+                    "sys.stdout.write('25% 1.5 MB/s\\r75% 3.0 MB/s\\r100% 3.0 MB/s\\n'); "
+                    "sys.stdout.flush()"
+                )
+                rc, out = fp._run_flatpak_task([sys.executable, "-c", script], ctx)
+                self.assertEqual(rc, 0)
+                self.assertIn("Updating org.example.App", out)
+                self.assertEqual(task.progress, 1.0)
+                self.assertGreater(task.speed_mbps, 0.0)
+                self.assertTrue(any("Updating org.example.App" in ln for ln in task.logs))
+
+                seen: list[str] = []
+                rc2, _out2 = run_streaming_command(
+                    [sys.executable, "-c", script],
+                    on_line=seen.append,
+                    use_pty=True,
+                )
+                self.assertEqual(rc2, 0)
+                self.assertTrue(any("75%" in ln for ln in seen), seen)
+            finally:
+                db.close()
+
+    def test_system_backend_run_sync_forces_c_utf8_and_strips_language(self):
+        sb = SystemBackend()
+        old_lc = os.environ.get("LC_ALL")
+        old_lang = os.environ.get("LANGUAGE")
+        os.environ["LC_ALL"] = "ar_EG.UTF-8"
+        os.environ["LANGUAGE"] = "ar:en"
+        try:
+            res = sb._run_sync(
+                [
+                    sys.executable,
+                    "-c",
+                    "import json, os; print(json.dumps({'lc': os.environ.get('LC_ALL'), 'lang': os.environ.get('LANGUAGE')}))",
+                ],
+                10,
+            )
+            self.assertEqual(res.returncode, 0)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["lc"], "C.UTF-8")
+            self.assertIsNone(data["lang"])
+        finally:
+            if old_lc is None:
+                os.environ.pop("LC_ALL", None)
+            else:
+                os.environ["LC_ALL"] = old_lc
+            if old_lang is None:
+                os.environ.pop("LANGUAGE", None)
+            else:
+                os.environ["LANGUAGE"] = old_lang
+
+    def test_auto_check_first_5_minutes_and_error_handling(self):
+        from app import SadeemStoreWindow
+
+        class _DummyWin:
+            _last_updates_auto_check = None
+            _should_auto_check_updates = SadeemStoreWindow._should_auto_check_updates
+
+        w = _DummyWin()
+        # Even at 45s uptime (<300s), initial None triggers auto-check
+        self.assertTrue(w._should_auto_check_updates(now=45.0))
+        w._last_updates_auto_check = 45.0
+        self.assertFalse(w._should_auto_check_updates(now=120.0))
+        self.assertTrue(w._should_auto_check_updates(now=350.0))
+
+        # Verify source initializes _last_updates_auto_check = None and checks error before updating timestamp
+        with open(os.path.join(SHARE_DIR, "app.py"), "r", encoding="utf-8") as f:
+            app_src = f.read()
+        self.assertIn("self._last_updates_auto_check: Optional[float] = None", app_src)
+        self.assertNotIn("self._last_updates_auto_check = 0.0", app_src)
+
+    def test_updates_page_keeps_terminal_log_visible_on_failure_and_cancel(self):
+        from ui.updates_page import UpdatesPage
+
+        class _Box:
+            def __init__(self):
+                self.visible = False
+            def set_visible(self, v):
+                self.visible = bool(v)
+            def get_visible(self):
+                return self.visible
+
+        class _Btn(_Box):
+            def __init__(self):
+                super().__init__()
+                self.label = ""
+                self.sensitive = True
+            def set_label(self, lbl):
+                self.label = lbl
+            def set_sensitive(self, s):
+                self.sensitive = bool(s)
+
+        class _Lbl:
+            def __init__(self):
+                self.text = ""
+            def set_text(self, txt):
+                self.text = txt
+            def set_title(self, txt):
+                self.text = txt
+            def set_subtitle(self, txt):
+                self.text = txt
+
+        class _PBar:
+            def __init__(self):
+                self.frac = 0.0
+                self.text = ""
+            def set_fraction(self, f):
+                self.frac = float(f)
+            def set_text(self, txt):
+                self.text = txt
+
+        class _Exp:
+            def __init__(self):
+                self.expanded = False
+            def set_expanded(self, e):
+                self.expanded = bool(e)
+
+        class _Buf:
+            def __init__(self):
+                self.text = ""
+            def set_text(self, txt):
+                self.text = txt
+            def get_end_iter(self):
+                return object()
+
+        class _TV:
+            def __init__(self):
+                self.buf = _Buf()
+            def get_buffer(self):
+                return self.buf
+            def scroll_to_iter(self, *_args):
+                pass
+
+        page = UpdatesPage.__new__(UpdatesPage)
+        page._last_checked_str = ""
+        page._apps_state = "available"
+        page._sys_state = "available"
+        page._apps_checked = True
+        page._sys_info = {"has_updates": True, "guard": "ready"}
+        page._app_updates = [{"id": "org.kde.krita", "name": "Krita", "backend": "flatpak"}]
+        page._last_sys_log_count = 0
+        page._last_apps_log_count = 0
+        page._sys_keep_log_visible = False
+        page._apps_keep_log_visible = False
+        page._active_sys_task_id = None
+        page._active_apps_task_id = None
+        page._app_rows = []
+        page._sys_rows = []
+        page._app_update_btns = []
+        page._sys_progress_box = _Box()
+        page._sys_stage_lbl = _Lbl()
+        page._sys_progress_bar = _PBar()
+        page._sys_log_exp = _Exp()
+        page._sys_log_tv = _TV()
+        page._sys_primary_btn = _Btn()
+        page._sys_recheck_btn = _Btn()
+        page._sys_cancel_btn = _Btn()
+        page._sys_reboot_btn = _Btn()
+        page._apps_progress_box = _Box()
+        page._apps_stage_lbl = _Lbl()
+        page._apps_progress_bar = _PBar()
+        page._apps_log_exp = _Exp()
+        page._apps_log_tv = _TV()
+        page._apps_primary_btn = _Btn()
+        page._apps_recheck_btn = _Btn()
+        page._apps_cancel_btn = _Btn()
+
+        # System update running -> failed must keep terminal visible & expanded with error log
+        sys_task = QueueTask(
+            task_id="sys-1",
+            app_id="sadeem-os-image",
+            title="System",
+            action="sys_update",
+            backend="system",
+            status="running",
+            progress=0.4,
+            logs=["Pulling manifest..."],
+            log_seq=1,
+        )
+        page.sync_task_progress(sys_task)
+        self.assertTrue(page._sys_progress_box.get_visible())
+
+        sys_task.status = "failed"
+        sys_task.error = "No space left on device"
+        sys_task.append_log("ERROR: No space left on device")
+        page.sync_task_progress(sys_task)
+        self.assertTrue(page._sys_progress_box.get_visible())
+        self.assertTrue(page._sys_log_exp.expanded)
+        self.assertIn("No space left on device", page._sys_stage_lbl.text)
+        self.assertIn("ERROR: No space left on device", page._sys_log_tv.buf.text)
+        self.assertEqual(page._sys_state, "available")
+
+        # App update running -> cancelled must keep terminal visible & expanded
+        app_task = QueueTask(
+            task_id="app-1",
+            app_id="flatpak-all",
+            title="Apps",
+            action="update",
+            backend="flatpak",
+            status="running",
+            progress=0.3,
+            logs=["Updating org.kde.krita"],
+            log_seq=1,
+        )
+        page.sync_task_progress(app_task)
+        self.assertTrue(page._apps_progress_box.get_visible())
+
+        app_task.status = "cancelled"
+        app_task.append_log("Cancelled by user")
+        page.sync_task_progress(app_task)
+        self.assertTrue(page._apps_progress_box.get_visible())
+        self.assertTrue(page._apps_log_exp.expanded)
+        self.assertIn("Cancelled by user", page._apps_log_tv.buf.text)
+        self.assertEqual(page._apps_state, "available")
+
+    def test_fwupdmgr_refresh_json_preamble_and_failure_propagates(self):
+        seen: list[list[str]] = []
+
+        def _fw_runner(argv, _timeout):
+            seen.append(argv)
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "transaction": None,
+                            "deployments": [
+                                {
+                                    "booted": True,
+                                    "container-image-reference": "ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem:45",
+                                    "container-image-reference-digest": "sha256:same",
+                                }
+                            ],
+                        }
+                    ),
+                    stderr="",
+                )
+            if argv[:3] == ["skopeo", "inspect", "--no-tags"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"Digest": "sha256:same"}), stderr="")
+            if argv == ["fwupdmgr", "refresh"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="Metadata updated", stderr="")
+            if argv == ["fwupdmgr", "get-updates", "--json"]:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout='Some non-JSON warning\n{"Devices": [{"Name": "UEFI", "Releases": [{"Version": "1.2.3", "Summary": "Security fix"}]}]}',
+                    stderr="",
+                )
+            if argv[:2] == ["fwupdmgr", "update"]:
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="Authorization failed")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb = SystemBackend(cmd_runner=_fw_runner, pty_runner=lambda _a, _cb, _ev: (0, "No upgrade available"), sleep_fn=lambda _s: None)
+        info = sb.check_updates()
+        self.assertIn(["fwupdmgr", "refresh"], seen)
+        self.assertEqual(len(info["firmware_updates"]), 1)
+        self.assertEqual(info["firmware_updates"][0]["version"], "1.2.3")
+
+        task = QueueTask(task_id="sys-fw", app_id="sadeem-os-image", title="OS", action="sys_update", backend="system")
+        ctx = TaskContext(task, lambda _t: None)
+        with self.assertRaises(RuntimeError):
+            sb.run_system_upgrade(ctx)
+
+    def test_polkit_fwupd_rules_and_detached_notification(self):
+        from backends.system_backend import send_store_notification
+
+        polkit_path = os.path.join(REPO_ROOT, "etc", "polkit-1", "rules.d", "49-sadeem-updater.rules")
+        with open(polkit_path, "r", encoding="utf-8") as f:
+            rules = f.read()
+        self.assertIn("org.freedesktop.fwupd.refresh-remote", rules)
+        self.assertIn("org.freedesktop.fwupd.update-internal", rules)
+        self.assertIn("org.freedesktop.fwupd.update-hotplug", rules)
+
+        popen_calls: list[tuple[list[str], dict]] = []
+
+        def _fake_popen(argv, **kwargs):
+            popen_calls.append((argv, kwargs))
+            return object()
+
+        with unittest.mock.patch("backends.system_backend.shutil.which", return_value="/usr/bin/notify-send"):
+            with unittest.mock.patch("backends.system_backend.subprocess.Popen", side_effect=_fake_popen):
+                ok = send_store_notification("Updates", "Body")
+        self.assertTrue(ok)
+        self.assertEqual(len(popen_calls), 1)
+        _argv, kwargs = popen_calls[0]
+        self.assertTrue(kwargs.get("start_new_session"))
+        self.assertTrue(kwargs.get("close_fds"))
+
+    def test_queue_popover_in_place_update_preserves_expander(self):
+        from ui.queue_drawer import QueuePopover
+
+        class _DummyBox:
+            def __init__(self):
+                self.children = []
+                self.visible = True
+            def insert_child_after(self, child, sibling):
+                if child in self.children:
+                    self.children.remove(child)
+                if sibling is None:
+                    self.children.insert(0, child)
+                else:
+                    idx = self.children.index(sibling)
+                    self.children.insert(idx + 1, child)
+            def reorder_child_after(self, child, sibling):
+                self.insert_child_after(child, sibling)
+            def remove(self, child):
+                if child in self.children:
+                    self.children.remove(child)
+            def set_visible(self, v):
+                self.visible = bool(v)
+
+        class _DummyBtn:
+            def __init__(self):
+                self.sensitive = True
+            def set_sensitive(self, s):
+                self.sensitive = bool(s)
+
+        class _DummyCard(_DummyBox):
+            pass
+
+        class _DummyLbl:
+            def __init__(self, text=""):
+                self.text = text
+                self.classes = set()
+            def get_text(self):
+                return self.text
+            def set_text(self, txt):
+                self.text = txt
+            def add_css_class(self, c):
+                self.classes.add(c)
+            def remove_css_class(self, c):
+                self.classes.discard(c)
+
+        class _DummyCancel:
+            def __init__(self):
+                self.visible = True
+            def set_visible(self, v):
+                self.visible = bool(v)
+
+        class _DummyPBar:
+            def __init__(self):
+                self.frac = 0.0
+            def set_fraction(self, f):
+                self.frac = float(f)
+
+        class _DummyExp:
+            def __init__(self):
+                self.visible = False
+                self.expanded = False
+            def set_visible(self, v):
+                self.visible = bool(v)
+
+        class _DummyBuf:
+            def __init__(self):
+                self.text = ""
+            def set_text(self, t_str):
+                self.text = t_str
+
+        class _DummyTV:
+            def __init__(self):
+                self.buf = _DummyBuf()
+            def get_buffer(self):
+                return self.buf
+
+        qm = QueueManager()
+        task = QueueTask(
+            task_id="q1",
+            app_id="org.kde.krita",
+            title="Update Krita",
+            action="update",
+            backend="flatpak",
+            status="running",
+            progress=0.25,
+            logs=["line 1"],
+            log_seq=1,
+        )
+        qm._tasks["q1"] = task
+        qm._order.append("q1")
+
+        pop = QueuePopover.__new__(QueuePopover)
+        pop.queue_mgr = qm
+        pop._task_widgets = {}
+        pop._empty_box = _DummyBox()
+        pop._scroll = _DummyBox()
+        pop._clear_btn = _DummyBtn()
+        pop._list_box = _DummyBox()
+
+        built_cards = []
+
+        def _fake_build(t_obj):
+            entry = {
+                "card": _DummyCard(),
+                "title_lbl": _DummyLbl(t_obj.title),
+                "status_lbl": _DummyLbl(),
+                "cancel_btn": _DummyCancel(),
+                "pbar": _DummyPBar(),
+                "stats_lbl": _DummyLbl(),
+                "exp": _DummyExp(),
+                "tv": _DummyTV(),
+                "last_log_seq": -1,
+                "last_log_text": "",
+            }
+            built_cards.append(entry["card"])
+            pop._update_task_card_entry(entry, t_obj)
+            return entry
+
+        pop._build_task_card_entry = _fake_build
+        pop.refresh()
+        self.assertEqual(len(built_cards), 1)
+        entry = pop._task_widgets["q1"]
+        entry["exp"].expanded = True
+
+        # Second refresh after log/progress update must NOT rebuild card or reset expander
+        task.progress = 0.8
+        task.append_log("line 2")
+        pop.refresh()
+        self.assertEqual(len(built_cards), 1)
+        self.assertTrue(entry["exp"].expanded)
+        self.assertAlmostEqual(entry["pbar"].frac, 0.8)
+        self.assertIn("line 2", entry["tv"].buf.text)
+        qm.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()
