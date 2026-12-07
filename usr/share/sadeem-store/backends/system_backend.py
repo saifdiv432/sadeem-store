@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -413,10 +414,23 @@ class SystemBackend:
                 booted_digest = digest
                 if digest:
                     known_digests.add(digest)
-            elif d.get("staged") is True or (idx == 0 and d.get("booted") is False):
+            elif d.get("staged") is True:
                 if digest:
                     known_digests.add(digest)
         return image_ref, booted_digest, known_digests
+
+    @staticmethod
+    def _has_layered_packages(status_data: dict[str, Any]) -> bool:
+        """Return True when the booted deployment has layered/local RPM packages."""
+        for d in status_data.get("deployments") or []:
+            if isinstance(d, dict) and d.get("booted"):
+                if (
+                    d.get("requested-packages")
+                    or d.get("requested-local-packages")
+                    or d.get("packages")
+                ):
+                    return True
+        return False
 
     def get_ostree_status_json(self) -> dict[str, Any]:
         if not self.has_rpm_ostree():
@@ -431,13 +445,10 @@ class SystemBackend:
         return {}
 
     def has_pending_reboot(self) -> bool:
-        """Return True when rpm-ostree has a staged deployment waiting for reboot."""
+        """Return True only when rpm-ostree has an actually staged deployment waiting for reboot."""
         data = self.get_ostree_status_json()
         deployments = data.get("deployments") or []
-        if isinstance(deployments, list) and deployments:
-            first = deployments[0]
-            if isinstance(first, dict) and first.get("booted") is False:
-                return True
+        if isinstance(deployments, list):
             for d in deployments:
                 if isinstance(d, dict) and d.get("staged") is True:
                     return True
@@ -509,15 +520,21 @@ class SystemBackend:
 
         data = status_data if status_data is not None else self.get_ostree_status_json()
         image_ref, booted_digest, known_digests = self._collect_local_oci_digests(data)
+        has_layered = self._has_layered_packages(data)
+        skopeo_error = ""
 
         if image_ref and self.has_skopeo():
             try:
+                last_skopeo = {"stdout": "", "stderr": ""}
+
                 def _run_skopeo(_attempt: int) -> tuple[int, str]:
                     r = self._run_sync(
                         ["skopeo", "inspect", "--no-tags", f"docker://{image_ref}"],
                         30,
                     )
-                    combined = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+                    last_skopeo["stdout"] = r.stdout or ""
+                    last_skopeo["stderr"] = r.stderr or ""
+                    combined = (last_skopeo["stdout"] + "\n" + last_skopeo["stderr"]).strip()
                     return r.returncode, combined
 
                 rc, out = run_command_with_network_retry(
@@ -526,8 +543,10 @@ class SystemBackend:
                     wait_fn=lambda d: (self._sleep_fn(min(d, 4.0)), True)[1],
                     backoff_schedule=(2.0, 4.0),
                 )
-                if rc == 0 and out.strip():
-                    inspect_data = json.loads(out)
+                stdout_text = last_skopeo["stdout"].strip()
+                if rc == 0 and stdout_text:
+                    json_start = stdout_text.find("{")
+                    inspect_data = json.loads(stdout_text[json_start:] if json_start != -1 else stdout_text)
                     remote_digest = str(inspect_data.get("Digest") or "").strip()
                     labels = inspect_data.get("Labels") or {}
                     if not isinstance(labels, dict):
@@ -545,19 +564,24 @@ class SystemBackend:
                     created_short = created[:10] if len(created) >= 10 else created
                     linux_ver = str(labels.get("ostree.linux") or "").strip()
 
-                    if remote_digest and remote_digest not in known_digests:
+                    if remote_digest and remote_digest not in known_digests and known_digests:
                         try:
                             raw_res = self._run_sync(["skopeo", "inspect", "--raw", f"docker://{image_ref}"], 20)
-                            if raw_res.returncode == 0 and (raw_res.stdout or "").strip():
-                                raw_meta = json.loads(raw_res.stdout)
-                                for mf in (raw_meta.get("manifests") or []):
-                                    mdig = str(mf.get("digest") or "").strip()
-                                    if mdig and mdig in known_digests:
-                                        remote_digest = mdig
-                                        break
+                            raw_stdout = raw_res.stdout or ""
+                            if raw_res.returncode == 0 and raw_stdout.strip():
+                                raw_sha = f"sha256:{hashlib.sha256(raw_stdout.encode('utf-8')).hexdigest()}"
+                                if raw_sha in known_digests:
+                                    remote_digest = raw_sha
+                                else:
+                                    raw_meta = json.loads(raw_stdout)
+                                    for mf in (raw_meta.get("manifests") or []):
+                                        mdig = str(mf.get("digest") or "").strip()
+                                        if mdig and mdig in known_digests:
+                                            remote_digest = mdig
+                                            break
                         except Exception:
                             pass
-                    if remote_digest and remote_digest not in known_digests:
+                    if remote_digest and known_digests and remote_digest not in known_digests:
                         ostree_available = True
                         if ver and created_short:
                             ostree_target_version = f"{ver} ({created_short})"
@@ -573,31 +597,28 @@ class SystemBackend:
                         ostree_changelog.append(f"Remote Digest: {remote_digest}")
                         if booted_digest:
                             ostree_changelog.append(f"Booted Digest: {booted_digest}")
-                    return {
-                        "available": ostree_available,
-                        "target_version": ostree_target_version,
-                        "changelog": ostree_changelog,
-                        "error": check_error,
-                    }
-                if rc != 0:
+                        return {
+                            "available": ostree_available,
+                            "target_version": ostree_target_version,
+                            "changelog": ostree_changelog,
+                            "error": "",
+                        }
+                    # Base OCI image matches local digest: return directly unless layered RPMs exist
+                    # or local digest is missing (fall through to rpm-ostree upgrade --check in those cases).
+                    if known_digests and not has_layered:
+                        return {
+                            "available": False,
+                            "target_version": "",
+                            "changelog": [],
+                            "error": "",
+                        }
+                else:
                     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-                    check_error = lines[-1] if lines else f"skopeo inspect exited ({rc})"
-                    return {
-                        "available": False,
-                        "target_version": "",
-                        "changelog": [],
-                        "error": check_error,
-                    }
+                    skopeo_error = lines[-1] if lines else f"skopeo inspect exited ({rc})"
             except Exception as exc:
-                check_error = str(exc)
-                return {
-                    "available": False,
-                    "target_version": "",
-                    "changelog": [],
-                    "error": check_error,
-                }
+                skopeo_error = str(exc)
 
-        # Fallback for non-OCI ostree or when skopeo is unavailable
+        # Fallback for non-OCI ostree, layered RPM deployments, missing digests, or when skopeo fails/is unavailable
         try:
             def _run_check(_attempt: int) -> tuple[int, str]:
                 r = self._run_sync(["rpm-ostree", "upgrade", "--check"], 60)
@@ -637,9 +658,9 @@ class SystemBackend:
                 if lines and not ostree_available:
                     ostree_available = True
             elif rc != 0 and not no_upd:
-                check_error = lines[-1] if lines else f"rpm-ostree check exited ({rc})"
+                check_error = lines[-1] if lines else (skopeo_error or f"rpm-ostree check exited ({rc})")
         except Exception as exc:
-            check_error = str(exc)
+            check_error = str(exc) or skopeo_error
 
         return {
             "available": ostree_available,

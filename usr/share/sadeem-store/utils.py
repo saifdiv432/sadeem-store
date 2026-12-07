@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import pty
@@ -20,6 +21,7 @@ import termios
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from typing import Callable, Iterable, Optional
@@ -30,7 +32,11 @@ TRANSIENT_NETWORK_ERROR_RE = re.compile(
     r"(?:"
     r"i/o timeout|"
     r"getblob|"
+    r"dial tcp|"
+    r"no such host|"
     r"connection reset|"
+    r"reset by peer|"
+    r"broken pipe|"
     r"connection refused|"
     r"connection timed out|"
     r"operation timed out|"
@@ -38,14 +44,27 @@ TRANSIENT_NETWORK_ERROR_RE = re.compile(
     r"timeout was reached|"
     r"temporary failure in name resolution|"
     r"could not resolve host|"
+    r"couldn't resolve host|"
+    r"couldn't connect to server|"
+    r"failed to connect|"
     r"name or service not known|"
     r"tls handshake timeout|"
+    r"ssl connect error|"
     r"unexpected eof|"
     r"eof while reading|"
     r"incomplete read|"
+    r"incompleteread|"
+    r"transfer closed with|"
+    r"bytes remaining to read|"
+    r"http2:|"
+    r"stream error|"
+    r"goaway|"
     r"no route to host|"
     r"network is unreachable|"
     r"server misbehaving|"
+    r"429\b|"
+    r"too many requests|"
+    r"500 internal server error|"
     r"502 bad gateway|"
     r"503 service unavailable|"
     r"504 gateway timeout|"
@@ -113,8 +132,20 @@ def is_transient_network_error(output: Optional[str]) -> bool:
     return bool(TRANSIENT_NETWORK_ERROR_RE.search(output))
 
 
-def is_network_reachable(host: str = "api.github.com", port: int = 443, timeout: float = 3.0) -> bool:
-    """Check OS network availability and TCP reachability to host:port."""
+DEFAULT_CONNECTIVITY_HOSTS: tuple[tuple[str, int], ...] = (
+    ("ghcr.io", 443),
+    ("dl.flathub.org", 443),
+    ("api.github.com", 443),
+)
+
+
+def is_network_reachable(
+    host: Optional[str] = None,
+    port: int = 443,
+    timeout: float = 3.0,
+    hosts: Optional[Iterable[tuple[str, int]]] = None,
+) -> bool:
+    """Check OS network availability and TCP reachability across multiple endpoints."""
     try:
         from gi.repository import Gio
         monitor = Gio.NetworkMonitor.get_default()
@@ -122,11 +153,20 @@ def is_network_reachable(host: str = "api.github.com", port: int = 443, timeout:
             return False
     except Exception:
         pass
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+    targets: list[tuple[str, int]] = [(host, port)] if host else list(hosts or DEFAULT_CONNECTIVITY_HOSTS)
+    for env_key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
+        proxy_val = (os.environ.get(env_key) or "").strip()
+        if proxy_val:
+            parsed = urllib.parse.urlparse(proxy_val if "://" in proxy_val else f"http://{proxy_val}")
+            if parsed.hostname:
+                targets.insert(0, (parsed.hostname, parsed.port or 8080))
+    for target_host, target_port in targets:
+        try:
+            with socket.create_connection((target_host, target_port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def wait_for_network_recovery(
@@ -390,7 +430,11 @@ def run_pty_streaming_command(
                 is_cr = delim == "\r"
                 cleaned = seg.strip()
                 if cleaned:
-                    if (not is_cr) or ("error:" in cleaned.lower()):
+                    if (
+                        (not is_cr)
+                        or ("error:" in cleaned.lower())
+                        or is_transient_network_error(cleaned)
+                    ):
                         lines.append(cleaned)
                     if on_line is not None:
                         on_line(cleaned, is_cr)
@@ -528,14 +572,22 @@ def download_file_verified(
                         out_f.flush()
                         os.fsync(out_f.fileno())
 
+                    if (
+                        total_expected is not None
+                        and total_expected > 0
+                        and downloaded < total_expected
+                        and attempt < max_retries
+                    ):
+                        raise http.client.IncompleteRead(b"", total_expected - downloaded)
+
                     if on_progress is not None:
                         on_progress(downloaded, total_expected or downloaded, speed_mbps)
                     break
 
             except DownloadCancelledError:
                 raise
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-                msg = str(exc)
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+                msg = str(exc) or type(exc).__name__
                 if isinstance(exc, urllib.error.HTTPError):
                     if exc.code == 416:
                         # Range not satisfiable; reset offset
@@ -543,7 +595,7 @@ def download_file_verified(
                     elif exc.code not in (429, 500, 502, 503, 504):
                         raise
                 elif not is_transient_network_error(msg) and not isinstance(
-                    exc, (TimeoutError, ConnectionError, urllib.error.URLError)
+                    exc, (TimeoutError, ConnectionError, urllib.error.URLError, http.client.HTTPException)
                 ):
                     raise
 

@@ -219,11 +219,14 @@ class QueuePopover(Gtk.Popover):
         entry["pbar"].set_fraction(task.progress if task.status != "done" else 1.0)
         entry["stats_lbl"].set_text(self._format_task_stats(task))
 
-        logs = list(task.logs or [])
+        if hasattr(task, "snapshot_logs"):
+            log_sig, logs = task.snapshot_logs()
+        else:
+            logs = list(task.logs or [])
+            log_sig = getattr(task, "log_seq", len(logs))
         has_logs = bool(logs)
         entry["exp"].set_visible(has_logs)
         if has_logs:
-            log_sig = getattr(task, "log_seq", len(logs))
             if log_sig != entry["last_log_seq"]:
                 entry["last_log_seq"] = log_sig
                 log_text = "\n".join(logs[-80:])

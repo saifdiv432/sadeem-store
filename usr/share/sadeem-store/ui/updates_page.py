@@ -33,6 +33,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
         on_reboot_now: Callable[[], None],
         on_cancel_apps: Optional[Callable[[], None]] = None,
         on_cleanup_flatpak: Optional[Callable[[], None]] = None,
+        has_active_app_updates: Optional[Callable[[], bool]] = None,
     ) -> None:
         super().__init__()
         self.set_vexpand(True)
@@ -46,11 +47,13 @@ class UpdatesPage(Gtk.ScrolledWindow):
         self.on_cancel_apps = on_cancel_apps or (lambda: None)
         self.on_reboot_now = on_reboot_now
         self.on_cleanup_flatpak = on_cleanup_flatpak
+        self._has_active_app_updates = has_active_app_updates
 
         self._last_checked_str = t("updates_never_checked")
         self._apps_state = "idle"
         self._sys_state = "idle"
         self._apps_checked = False
+        self._apps_check_error = ""
         self._sys_info: dict[str, Any] = {}
         self._app_updates: list[dict[str, Any]] = []
         self._last_sys_log_count = 0
@@ -353,6 +356,14 @@ class UpdatesPage(Gtk.ScrolledWindow):
         self._app_update_btns: list[Gtk.Button] = []
 
         if not self._app_updates:
+            apps_err = getattr(self, "_apps_check_error", "")
+            if apps_err:
+                row = Adw.ActionRow(title=f"{t('queue_status_failed')}: {apps_err}")
+                row.set_use_markup(False)
+                row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["dialog-warning-symbolic"])))
+                self._apps_group.add(row)
+                self._app_rows.append(row)
+                return
             msg = t("updates_never_checked") if initial else t("updates_apps_none")
             icon_candidates = (
                 ["system-software-update-symbolic", "view-refresh-symbolic"]
@@ -468,8 +479,15 @@ class UpdatesPage(Gtk.ScrolledWindow):
             self._sys_group.add(fw_row)
             self._sys_rows.append(fw_row)
 
-    def set_app_updates(self, updates: list[dict[str, Any]], app_task_active: bool = False) -> None:
-        self._mark_checked_now()
+    def set_app_updates(
+        self,
+        updates: list[dict[str, Any]],
+        app_task_active: bool = False,
+        check_error: str = "",
+    ) -> None:
+        self._apps_check_error = str(check_error or "").strip()
+        if not self._apps_check_error:
+            self._mark_checked_now()
         self._apps_checked = True
         self._app_updates = list(updates or [])
         if app_task_active:
@@ -567,7 +585,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
         for btn in getattr(self, "_app_update_btns", []):
             btn.set_sensitive(sensitive)
 
-    def sync_task_progress(self, task: Any) -> None:
+    def sync_task_progress(self, task: Any, other_app_updates_active: Optional[bool] = None) -> None:
         """Update inline progress bar, percentage, stage description, and live log from QueueTask."""
         if task is None:
             return
@@ -578,7 +596,11 @@ class UpdatesPage(Gtk.ScrolledWindow):
         progress = max(0.0, min(1.0, float(getattr(task, "progress", 0.0) or 0.0)))
         message = str(getattr(task, "message", "") or "").strip()
         error = str(getattr(task, "error", "") or "").strip()
-        logs = list(getattr(task, "logs", []) or [])
+        if hasattr(task, "snapshot_logs"):
+            log_sig, logs = task.snapshot_logs()
+        else:
+            logs = list(getattr(task, "logs", []) or [])
+            log_sig = getattr(task, "log_seq", len(logs))
         is_active = status in ("queued", "running", "retrying")
         is_queued = status == "queued"
 
@@ -601,12 +623,10 @@ class UpdatesPage(Gtk.ScrolledWindow):
                 self._sys_progress_bar.set_fraction(0.0 if is_queued else progress)
                 self._sys_progress_bar.set_text(pct_str)
                 self._sys_stage_lbl.set_text(queued_lbl if is_queued else (message or t("updates_sys_running_desc")))
-                log_sig = getattr(task, "log_seq", len(logs))
                 if log_sig != self._last_sys_log_count:
                     self._last_sys_log_count = log_sig
                     self._update_log_view(self._sys_log_tv, logs)
             else:
-                log_sig = getattr(task, "log_seq", len(logs))
                 if logs and log_sig != self._last_sys_log_count:
                     self._last_sys_log_count = log_sig
                     self._update_log_view(self._sys_log_tv, logs)
@@ -646,15 +666,19 @@ class UpdatesPage(Gtk.ScrolledWindow):
                 self._apps_progress_bar.set_fraction(0.0 if is_queued else progress)
                 self._apps_progress_bar.set_text(pct_str)
                 self._apps_stage_lbl.set_text(queued_lbl if is_queued else (message or t("updates_apps_running_desc")))
-                log_sig = getattr(task, "log_seq", len(logs))
                 if log_sig != self._last_apps_log_count:
                     self._last_apps_log_count = log_sig
                     self._update_log_view(self._apps_log_tv, logs)
             else:
-                log_sig = getattr(task, "log_seq", len(logs))
                 if logs and log_sig != self._last_apps_log_count:
                     self._last_apps_log_count = log_sig
                     self._update_log_view(self._apps_log_tv, logs)
+                has_cb = getattr(self, "_has_active_app_updates", None)
+                still_active = (
+                    other_app_updates_active
+                    if other_app_updates_active is not None
+                    else (bool(has_cb()) if has_cb is not None else False)
+                )
                 if status in ("cancelled", "failed"):
                     self._apps_keep_log_visible = True
                     err_detail = error or message
@@ -668,13 +692,19 @@ class UpdatesPage(Gtk.ScrolledWindow):
                         t("queue_status_cancelled") if status == "cancelled" else t("queue_status_failed")
                     )
                     self._apps_log_exp.set_expanded(True)
-                    self._apps_state = "available" if self._app_updates else "idle"
-                    self._apply_apps_button_state()
-                    self._sync_app_row_buttons()
-                elif status == "done":
-                    self._apps_keep_log_visible = False
-                    self._last_apps_log_count = 0
-                    if self._apps_state == "running":
+                    if not still_active:
                         self._apps_state = "available" if self._app_updates else "idle"
                         self._apply_apps_button_state()
                         self._sync_app_row_buttons()
+                elif status == "done":
+                    if still_active:
+                        self._apps_state = "running"
+                        self._apply_apps_button_state()
+                        self._sync_app_row_buttons()
+                    else:
+                        self._apps_keep_log_visible = False
+                        self._last_apps_log_count = 0
+                        if self._apps_state == "running":
+                            self._apps_state = "available" if self._app_updates else "idle"
+                            self._apply_apps_button_state()
+                            self._sync_app_row_buttons()

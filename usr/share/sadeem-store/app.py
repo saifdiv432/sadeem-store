@@ -171,6 +171,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._tab_dirty = {"installed": True, "sadeem": True, "categories": True}
         self._last_updates_auto_check: Optional[float] = None
         self._checking_apps = False
+        self._recheck_apps_pending = False
         self._checking_sys = False
         self._source_filter = "all"  # all | flatpak | github | distrobox | system
         self._verified_only = False
@@ -358,6 +359,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 on_cancel_apps=self.cancel_app_updates,
                 on_reboot_now=self.prompt_reboot,
                 on_cleanup_flatpak=self._cleanup_unused_flatpaks,
+                has_active_app_updates=self._has_active_app_updates,
             ),
             "drivers": lambda: DriversPage(
                 drivers_backend=self.drivers,
@@ -588,13 +590,20 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 remote = self.flatpak.search_remote(query_str, limit=20)
                 if not remote or self._closing:
                     return
-                merged = self.db.search_apps(
+                db_hits = self.db.search_apps(
                     query_str,
                     backend=src_filter,
                     verified_only=ver_only,
                     limit=60,
                 )
+                merged = self._merge_remote_search_results(
+                    db_hits,
+                    remote,
+                    verified_only=ver_only,
+                    limit=60,
+                )
                 inst_ids_after = self._all_installed_ids()
+                upd_ids_after = self._all_update_ids()
 
                 def _update_ui() -> bool:
                     if (self._search_entry.get_text() or "").strip() == query_str and not self._closing:
@@ -602,13 +611,37 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                             query_str,
                             merged,
                             inst_ids_after,
-                            upd_ids,
+                            upd_ids_after,
                         )
                     return False
 
                 GLib.idle_add(_update_ui)
 
         self._submit_bg(_search_worker)
+
+    def _merge_remote_search_results(
+        self,
+        local_hits: list[dict[str, Any]],
+        remote_hits: list[dict[str, Any]],
+        *,
+        verified_only: bool = False,
+        limit: int = 60,
+    ) -> list[dict[str, Any]]:
+        """Merge local FTS5 results with remote Flathub /search hits without dropping semantic matches."""
+        merged = list(local_hits)
+        seen_ids = {str(a.get("id", "")) for a in merged if a.get("id")}
+        for r in remote_hits:
+            rid = str(r.get("id") or "")
+            if not rid or rid in seen_ids:
+                continue
+            if verified_only and not r.get("verified"):
+                continue
+            doc = self.db.get_app(rid) or r
+            if verified_only and not doc.get("verified"):
+                continue
+            merged.append(doc)
+            seen_ids.add(rid)
+        return merged[:limit]
 
     def _all_installed_ids(self) -> set[str]:
         ids = (
@@ -1169,34 +1202,57 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         if not ok:
             self._show_toast(t("toast_launch_failed", name=name))
 
+    def _has_active_app_updates(self) -> bool:
+        return any(
+            tk.action == "update" and tk.status in ("queued", "running", "retrying")
+            for tk in self.queue_mgr.list_tasks()
+        )
+
     def check_app_updates_async(self) -> None:
         if self._checking_apps:
+            self._recheck_apps_pending = True
             return
         self._checking_apps = True
+        self._recheck_apps_pending = False
         if "updates" in self._built_pages:
             self._updates_page.set_app_checking(True)
 
         def _worker() -> None:
+            apps_active = False
+            fp_err = ""
+            should_recheck = False
             try:
                 fp_upds = self.flatpak.list_updates()
+                fp_err = str(getattr(self.flatpak, "last_updates_error", "") or "")
                 gh_upds = self.github.check_updates(self.catalog_items)
                 self._app_updates = fp_upds + gh_upds
-                apps_active = any(
-                    tk.action == "update" and tk.status in ("queued", "running", "retrying")
-                    for tk in self.queue_mgr.list_tasks()
-                )
+                apps_active = self._has_active_app_updates()
+            except Exception as exc:
+                fp_err = str(exc)
+                apps_active = self._has_active_app_updates()
             finally:
                 self._checking_apps = False
+                should_recheck = bool(self._recheck_apps_pending and not self._closing)
+                self._recheck_apps_pending = False
             if not self._closing:
                 GLib.idle_add(
                     lambda: (
-                        (self._updates_page.set_app_checking(False), self._updates_page.set_app_updates(self._app_updates, apps_active))
+                        (
+                            self._updates_page.set_app_checking(False),
+                            self._updates_page.set_app_updates(
+                                self._app_updates,
+                                apps_active,
+                                check_error=fp_err,
+                            ),
+                        )
                         if "updates" in self._built_pages
                         else None,
                         False,
                     )[-1]
                 )
                 self._refresh_views_async()
+                if should_recheck:
+                    GLib.idle_add(lambda: (self.check_app_updates_async(), False)[1])
 
         self._submit_bg(_worker)
 
@@ -1374,7 +1430,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._queue_badge.set_text(str(count))
         self._queue_badge.set_visible(count > 0)
         if task is not None and "updates" in self._built_pages:
-            self._updates_page.sync_task_progress(task)
+            self._updates_page.sync_task_progress(
+                task,
+                other_app_updates_active=self._has_active_app_updates(),
+            )
 
     def _show_toast(self, text: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(text))

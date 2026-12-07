@@ -31,17 +31,24 @@ class QueueTask:
     created_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _log_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def append_log(self, line: str, *, replace_last: bool = False) -> None:
         if not line:
             return
-        if replace_last and self.logs:
-            self.logs[-1] = line
-        else:
-            self.logs.append(line)
-            if len(self.logs) > 500:
-                del self.logs[: len(self.logs) - 500]
-        self.log_seq += 1
+        with self._log_lock:
+            if replace_last and self.logs:
+                self.logs[-1] = line
+            else:
+                self.logs.append(line)
+                if len(self.logs) > 500:
+                    del self.logs[: len(self.logs) - 500]
+            self.log_seq += 1
+
+    def snapshot_logs(self) -> tuple[int, list[str]]:
+        """Return a thread-safe (log_seq, logs_copy) snapshot."""
+        with self._log_lock:
+            return self.log_seq, list(self.logs)
 
 
 class TaskContext:

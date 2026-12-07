@@ -232,6 +232,7 @@ class FlatpakBackend:
 
     def __init__(self, db: StoreDB) -> None:
         self.db = db
+        self.last_updates_error: str = ""
 
     def has_flatpak(self) -> bool:
         return shutil.which("flatpak") is not None
@@ -783,10 +784,14 @@ class FlatpakBackend:
     def get_permissions(self, app_id: str) -> tuple[str, list[dict[str, str]]]:
         return parse_flatpak_permissions(self.get_raw_permissions(app_id))
 
-    def list_updates(self) -> list[dict[str, Any]]:
-        """List available Flatpak app updates."""
+    def list_updates(self, *, raise_on_error: bool = False) -> list[dict[str, Any]]:
+        """List available Flatpak app updates, distinguishing no-updates from CLI/network errors."""
+        self.last_updates_error = ""
         if not self.has_flatpak():
             return []
+        proc_env = os.environ.copy()
+        proc_env["LC_ALL"] = "C.UTF-8"
+        proc_env.pop("LANGUAGE", None)
         try:
             res = subprocess.run(
                 [
@@ -801,8 +806,14 @@ class FlatpakBackend:
                 text=True,
                 timeout=25,
                 check=False,
+                env=proc_env,
             )
             if res.returncode != 0:
+                err_txt = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()
+                err_lines = [ln.strip() for ln in err_txt.splitlines() if ln.strip()]
+                self.last_updates_error = err_lines[-1] if err_lines else f"flatpak remote-ls exited ({res.returncode})"
+                if raise_on_error:
+                    raise RuntimeError(self.last_updates_error)
                 return []
             updates: list[dict[str, Any]] = []
             for line in res.stdout.splitlines():
@@ -821,7 +832,10 @@ class FlatpakBackend:
                     }
                 )
             return updates
-        except Exception:
+        except Exception as exc:
+            self.last_updates_error = str(exc) or type(exc).__name__
+            if raise_on_error:
+                raise
             return []
 
     def _run_flatpak_task(self, argv: list[str], task_ctx: Any) -> tuple[int, str]:

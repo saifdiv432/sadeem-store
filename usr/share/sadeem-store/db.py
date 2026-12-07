@@ -20,15 +20,15 @@ _AR_ALEF_RE = re.compile(r"[أإآٱ]")
 def normalize_search_text(text: str) -> str:
     """
     Normalize Arabic & Latin text for forgiving FTS5 indexing and search:
-    - Strip Arabic diacritics/tatweel
-    - Normalize أ/إ/آ/ٱ -> ا, ة -> ه, ى -> ي
+    - Strip Arabic diacritics/tatweel and standalone hamza
+    - Normalize أ/إ/آ/ٱ -> ا, ة -> ه, ى -> ي, ؤ -> و, ئ -> ي
     - Lowercase Latin characters
     """
     if not text or not isinstance(text, str):
         return ""
     s = _AR_DIACRITICS_RE.sub("", text)
     s = _AR_ALEF_RE.sub("ا", s)
-    s = s.replace("ة", "ه").replace("ى", "ي")
+    s = s.replace("ة", "ه").replace("ى", "ي").replace("ؤ", "و").replace("ئ", "ي").replace("ء", "")
     return s.lower().strip()
 
 
@@ -38,7 +38,13 @@ def _safe_fts_query(raw: str) -> str:
     tokens = re.findall(r"[\w\u0600-\u06FF]+", norm)
     if not tokens:
         return ""
-    return " ".join(f'"{tok}"*' for tok in tokens[:8])
+    parts: list[str] = []
+    for tok in tokens[:8]:
+        if len(tok) >= 4 and tok.startswith("ال") and re.search(r"[\u0600-\u06FF]", tok):
+            parts.append(f'("{tok}"* OR "{tok[2:]}"*)')
+        else:
+            parts.append(f'"{tok}"*')
+    return " AND ".join(parts)
 
 
 def _build_search_blob(app: dict[str, Any]) -> str:
@@ -59,8 +65,16 @@ def _build_search_blob(app: dict[str, Any]) -> str:
             parts.extend(str(v) for v in vals if v)
     raw_blob = " ".join(p for p in parts if p)
     norm_blob = normalize_search_text(raw_blob)
+    # Index stem without leading Arabic definite article 'ال' so 'متصفح' matches 'المتصفح'
+    ar_stems: list[str] = []
+    for tok in re.findall(r"[\u0600-\u06FF]+", norm_blob):
+        if len(tok) >= 4 and tok.startswith("ال"):
+            stem = tok[2:]
+            if stem not in ar_stems:
+                ar_stems.append(stem)
+    stem_part = f" {' '.join(ar_stems)}" if ar_stems else ""
     # Include both raw lower and normalized forms so exact + normalized matches hit
-    return f"{raw_blob.lower()} {norm_blob}".strip()
+    return f"{raw_blob.lower()} {norm_blob}{stem_part}".strip()
 
 
 class StoreDB:
@@ -285,16 +299,29 @@ class StoreDB:
                 metadata_json = json.dumps(app.get("metadata") or {}, ensure_ascii=False)
                 updated_at = float(app.get("updated_at") or now)
 
-                # Merge existing search terms/fields if row already exists so catalog Arabic names are never lost
+                # Merge existing search terms/fields if row already exists so catalog Arabic names
+                # and descriptions are never lost in apps or apps_fts
                 prev = cur.execute(
-                    "SELECT name_ar, summary_ar, search_blob, icon FROM apps WHERE id = ?",
+                    """
+                    SELECT name_ar, summary, summary_ar, description, description_ar,
+                           developer, search_blob, icon
+                    FROM apps WHERE id = ?
+                    """,
                     (app_id,),
                 ).fetchone()
                 if prev:
                     if not name_ar and prev["name_ar"]:
                         name_ar = str(prev["name_ar"])
+                    if not summary and prev["summary"]:
+                        summary = str(prev["summary"])
                     if not summary_ar and prev["summary_ar"]:
                         summary_ar = str(prev["summary_ar"])
+                    if not description and prev["description"]:
+                        description = str(prev["description"])
+                    if not description_ar and prev["description_ar"]:
+                        description_ar = str(prev["description_ar"])
+                    if not developer and prev["developer"]:
+                        developer = str(prev["developer"])
                     # Preserve an existing local file path icon if incoming icon is just an app ID
                     prev_icon = str(prev["icon"] or "")
                     if prev_icon.startswith("/") and os.path.isfile(prev_icon) and not icon.startswith("/"):
@@ -307,14 +334,24 @@ class StoreDB:
                         "name_ar": name_ar,
                         "summary": summary,
                         "summary_ar": summary_ar,
+                        "description": description,
+                        "description_ar": description_ar,
+                        "developer": developer,
                     }
                 )
                 if prev and prev["search_blob"]:
-                    prev_tokens = set(str(prev["search_blob"]).split())
-                    new_tokens = search_blob.split()
-                    extra = [tok for tok in prev_tokens if tok not in new_tokens]
+                    prev_tokens = str(prev["search_blob"]).split()
+                    new_token_set = set(search_blob.split())
+                    extra: list[str] = []
+                    seen_extra: set[str] = set()
+                    for tok in prev_tokens:
+                        if tok not in new_token_set and tok not in seen_extra:
+                            seen_extra.add(tok)
+                            extra.append(tok)
+                            if len(extra) >= 120:
+                                break
                     if extra:
-                        search_blob = f"{search_blob} {' '.join(extra[:120])}".strip()
+                        search_blob = f"{search_blob} {' '.join(extra)}".strip()
 
                 cur.execute(
                     """
@@ -447,6 +484,8 @@ class StoreDB:
         """Full-text FTS5 search ranked by exact/prefix/name match, then popularity & BM25."""
         fts_q = _safe_fts_query(query)
         if not fts_q:
+            if (query or "").strip():
+                return []
             return self.list_apps(
                 backend=backend,
                 verified_only=verified_only,
@@ -480,10 +519,11 @@ class StoreDB:
             rows = self._conn.execute(sql, params).fetchall()
             if not rows:
                 norm = normalize_search_text(query)
-                if not norm:
+                like_tokens = re.findall(r"[\w\u0600-\u06FF]+", norm)[:6]
+                if not like_tokens:
                     return []
-                like_clauses: list[str] = ["search_blob LIKE ?"]
-                like_params: list[Any] = [f"%{norm}%"]
+                like_clauses: list[str] = ["search_blob LIKE ?" for _ in like_tokens]
+                like_params: list[Any] = [f"%{tok}%" for tok in like_tokens]
                 if backend and backend != "all":
                     like_clauses.append("backend = ?")
                     like_params.append(backend)

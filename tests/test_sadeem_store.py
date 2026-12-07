@@ -1832,5 +1832,389 @@ class TestPhase1CriticalFixes(unittest.TestCase):
         qm.shutdown()
 
 
+class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
+    def test_skopeo_separates_stderr_and_computes_raw_sha256_index(self):
+        raw_index = json.dumps({"schemaVersion": 2, "manifests": [{"digest": "sha256:archdigest"}]})
+        raw_index_sha = f"sha256:{hashlib.sha256(raw_index.encode('utf-8')).hexdigest()}"
+        status_json = json.dumps(
+            {
+                "transaction": None,
+                "deployments": [
+                    {
+                        "booted": True,
+                        "container-image-reference": "ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem:45",
+                        "container-image-reference-digest": raw_index_sha,
+                    }
+                ],
+            }
+        )
+
+        def _runner(argv, _timeout):
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=status_json, stderr="")
+            if argv[:3] == ["skopeo", "inspect", "--no-tags"]:
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout=json.dumps({"Digest": "sha256:archdigest", "Labels": {}}),
+                    stderr='time="2026-12-07" level=warning msg="using cached auth"\n',
+                )
+            if argv[:3] == ["skopeo", "inspect", "--raw"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=raw_index, stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb = SystemBackend(cmd_runner=_runner, sleep_fn=lambda _s: None)
+        res = sb.check_updates()
+        self.assertEqual(res["check_error"], "")
+        self.assertFalse(res["ostree_available"])
+
+    def test_skopeo_failure_and_layered_packages_fallback_to_rpm_ostree_check(self):
+        # 1. skopeo fails -> falls back to rpm-ostree upgrade --check
+        status_oci = json.dumps(
+            {
+                "transaction": None,
+                "deployments": [
+                    {
+                        "booted": True,
+                        "container-image-reference": "ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem:45",
+                        "container-image-reference-digest": "sha256:old111",
+                    }
+                ],
+            }
+        )
+
+        def _skopeo_fail_runner(argv, _timeout):
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=status_oci, stderr="")
+            if argv[0] == "skopeo":
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unauthorized")
+            if argv == ["rpm-ostree", "upgrade", "--check"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="AvailableUpdate:\n  Version: 45.99\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb_fb = SystemBackend(cmd_runner=_skopeo_fail_runner, sleep_fn=lambda _s: None)
+        res_fb = sb_fb.check_updates()
+        self.assertTrue(res_fb["ostree_available"])
+        self.assertEqual(res_fb["ostree_target_version"], "45.99")
+
+        # 2. Same base digest + layered packages -> still runs rpm-ostree upgrade --check
+        status_layered = json.dumps(
+            {
+                "transaction": None,
+                "deployments": [
+                    {
+                        "booted": True,
+                        "requested-packages": ["akmod-nvidia"],
+                        "container-image-reference": "ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem:45",
+                        "container-image-reference-digest": "sha256:same",
+                    }
+                ],
+            }
+        )
+
+        def _layered_runner(argv, _timeout):
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=status_layered, stderr="")
+            if argv[:3] == ["skopeo", "inspect", "--no-tags"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"Digest": "sha256:same"}), stderr="")
+            if argv == ["rpm-ostree", "upgrade", "--check"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="AvailableUpdate:\n  Upgraded: nvidia 580 -> 581\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        sb_lay = SystemBackend(cmd_runner=_layered_runner, sleep_fn=lambda _s: None)
+        res_lay = sb_lay.check_updates()
+        self.assertTrue(res_lay["ostree_available"])
+
+    def test_has_pending_reboot_ignores_rollback_and_pinned_unstaged(self):
+        rollback_json = json.dumps(
+            {
+                "transaction": None,
+                "deployments": [
+                    {"booted": False, "staged": False, "pinned": True, "version": "45.2"},
+                    {"booted": True, "staged": False, "version": "45.1"},
+                ],
+            }
+        )
+        sb = SystemBackend(
+            cmd_runner=lambda argv, _t: subprocess.CompletedProcess(argv, 0, stdout=rollback_json, stderr=""),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertFalse(sb.has_pending_reboot())
+        self.assertEqual(sb.check_conflict_guard(), "ready")
+
+    def test_queue_log_lock_flatpak_error_and_updates_page_multi_task(self):
+        from ui.updates_page import UpdatesPage
+
+        qt = QueueTask(task_id="lock-t", app_id="a", title="A", action="update", backend="flatpak")
+        errors: list[Exception] = []
+
+        def _writer():
+            try:
+                for i in range(200):
+                    qt.append_log(f"line-{i}", replace_last=(i % 10 == 9))
+            except Exception as exc:
+                errors.append(exc)
+
+        def _reader():
+            try:
+                for _ in range(200):
+                    seq, logs = qt.snapshot_logs()
+                    self.assertGreaterEqual(seq, len(logs))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_writer), threading.Thread(target=_reader)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=5.0)
+        self.assertEqual(errors, [])
+
+        # FlatpakBackend.list_updates distinguishes error from empty updates
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "fp.db"))
+            try:
+                fp = FlatpakBackend(db)
+                with unittest.mock.patch("backends.flatpak_backend.shutil.which", return_value="/usr/bin/flatpak"):
+                    with unittest.mock.patch(
+                        "backends.flatpak_backend.subprocess.run",
+                        return_value=subprocess.CompletedProcess(["flatpak"], 1, stdout="", stderr="No route to host"),
+                    ):
+                        upds = fp.list_updates()
+                        self.assertEqual(upds, [])
+                        self.assertIn("No route to host", fp.last_updates_error)
+                        with self.assertRaises(RuntimeError):
+                            fp.list_updates(raise_on_error=True)
+            finally:
+                db.close()
+
+        # UpdatesPage keeps running state when other app update tasks remain active
+        class _Box:
+            def __init__(self):
+                self.visible = False
+            def set_visible(self, v):
+                self.visible = bool(v)
+            def get_visible(self):
+                return self.visible
+
+        class _Btn(_Box):
+            def set_label(self, _lbl):
+                pass
+            def set_sensitive(self, _s):
+                pass
+
+        class _Lbl:
+            def set_text(self, _txt):
+                pass
+
+        class _PBar:
+            def set_fraction(self, _f):
+                pass
+            def set_text(self, _t):
+                pass
+
+        class _Exp:
+            def set_expanded(self, _e):
+                pass
+
+        class _Buf:
+            def set_text(self, _t):
+                pass
+            def get_end_iter(self):
+                return object()
+
+        class _TV:
+            def __init__(self):
+                self.buf = _Buf()
+            def get_buffer(self):
+                return self.buf
+            def scroll_to_iter(self, *_args):
+                pass
+
+        page = UpdatesPage.__new__(UpdatesPage)
+        page._apps_state = "running"
+        page._apps_keep_log_visible = False
+        page._active_apps_task_id = "u1"
+        page._last_apps_log_count = 0
+        page._app_updates = [{"id": "zapfast", "name": "ZapFast", "backend": "github"}]
+        page._app_update_btns = []
+        page._apps_progress_box = _Box()
+        page._apps_progress_box.set_visible(True)
+        page._apps_stage_lbl = _Lbl()
+        page._apps_progress_bar = _PBar()
+        page._apps_log_exp = _Exp()
+        page._apps_log_tv = _TV()
+        page._apps_primary_btn = _Btn()
+        page._apps_recheck_btn = _Btn()
+        page._apps_cancel_btn = _Btn()
+
+        t_done = QueueTask(task_id="u1", app_id="flatpak-all", title="Apps", action="update", backend="flatpak", status="done")
+        page.sync_task_progress(t_done, other_app_updates_active=True)
+        self.assertEqual(page._apps_state, "running")
+        self.assertTrue(page._apps_progress_box.get_visible())
+
+        page.sync_task_progress(t_done, other_app_updates_active=False)
+        self.assertEqual(page._apps_state, "available")
+        self.assertFalse(page._apps_progress_box.get_visible())
+
+    def test_network_probes_incomplete_read_retry_and_pty_cr_network_error(self):
+        from utils import is_network_reachable, run_pty_streaming_command
+
+        for err_msg in (
+            "dial tcp 1.2.3.4:443: i/o timeout",
+            "lookup ghcr.io: no such host",
+            "fatal: couldn't resolve host",
+            "read: connection reset by peer",
+            "write: broken pipe",
+            "transfer closed with 1234 bytes remaining to read",
+            "http2: client connection lost",
+            "HTTP 429 Too Many Requests",
+            "500 Internal Server Error",
+        ):
+            self.assertTrue(is_transient_network_error(err_msg), err_msg)
+
+        # PTY preserves transient network error line terminated by \r
+        rc, out = run_pty_streaming_command(
+            [sys.executable, "-c", 'import sys; sys.stdout.write("dial tcp 1.2.3.4:443: i/o timeout\\r"); sys.stdout.flush(); sys.exit(1)']
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn("dial tcp", out)
+
+        # Multi-host probe succeeds if second host succeeds
+        calls: list[tuple[str, int]] = []
+
+        def _fake_conn(addr, timeout=3.0):
+            calls.append(addr)
+            if addr[0] == "ghcr.io":
+                raise OSError("unreachable")
+            return contextlib.nullcontext()
+
+        import contextlib
+        with unittest.mock.patch("utils.socket.create_connection", side_effect=_fake_conn):
+            self.assertTrue(is_network_reachable())
+        self.assertGreaterEqual(len(calls), 2)
+
+        # download_file_verified retries on IncompleteRead
+        payload = b"SadeemStoreVerifiedPayload" * 200
+        req_count = {"n": 0}
+
+        class _FlakyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                req_count["n"] += 1
+                if req_count["n"] == 1:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload[:500])
+                    self.wfile.flush()
+                    self.connection.close()
+                    return
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                    part = payload[start:]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{len(payload) - 1}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(part)))
+                    self.end_headers()
+                    self.wfile.write(part)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _FlakyHandler) as httpd:
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    dest = os.path.join(tmp, "resumed.bin")
+                    with unittest.mock.patch("utils.wait_for_network_recovery", return_value=True):
+                        info = download_file_verified(
+                            f"http://127.0.0.1:{port}/resumed.bin",
+                            dest,
+                            expected_sha256=hashlib.sha256(payload).hexdigest(),
+                        )
+                    self.assertEqual(info["size"], len(payload))
+                    self.assertGreaterEqual(req_count["n"], 2)
+            finally:
+                httpd.shutdown()
+
+    def test_db_upsert_preserves_fts_description_symbol_query_and_arabic_al(self):
+        from app import SadeemStoreWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "fts_preserve.db"))
+            try:
+                db.upsert_apps(
+                    [
+                        {
+                            "id": "org.example.Audio",
+                            "backend": "flatpak",
+                            "name": "Sound Studio",
+                            "name_ar": "استوديو الصوت",
+                            "summary": "Edit tracks",
+                            "description": "Multitrack mastering synthesizer workstation",
+                            "verified": True,
+                        },
+                        {
+                            "id": "org.example.Browser",
+                            "backend": "flatpak",
+                            "name": "Fast Browser",
+                            "name_ar": "المتصفح السريع",
+                            "summary": "قارئ ويب سريع",
+                            "verified": False,
+                        },
+                    ]
+                )
+                # Second upsert with empty description (like sync_popular_from_api / search_remote)
+                db.upsert_apps(
+                    [
+                        {
+                            "id": "org.example.Audio",
+                            "backend": "flatpak",
+                            "name": "Sound Studio",
+                            "summary": "Edit tracks",
+                            "description": "",
+                            "popular": True,
+                        }
+                    ]
+                )
+                hits = db.search_apps("synthesizer")
+                self.assertTrue(any(h["id"] == "org.example.Audio" for h in hits))
+
+                # Symbol-only queries must return empty list, not all apps
+                self.assertEqual(db.search_apps("---"), [])
+                self.assertEqual(db.search_apps("..."), [])
+                self.assertEqual(db.search_apps("+++"), [])
+
+                # Arabic 'ال' stripping & hamza normalization ('قاري' -> 'قارئ', 'متصفح' -> 'المتصفح')
+                self.assertTrue(any(h["id"] == "org.example.Browser" for h in db.search_apps("متصفح")))
+                self.assertTrue(any(h["id"] == "org.example.Browser" for h in db.search_apps("المتصفح")))
+                self.assertTrue(any(h["id"] == "org.example.Browser" for h in db.search_apps("قاري")))
+
+                # Remote search merge retains remote semantic hits while respecting verified_only
+                class _DummySearchWin:
+                    def __init__(self, db_ref):
+                        self.db = db_ref
+                    _merge_remote_search_results = SadeemStoreWindow._merge_remote_search_results
+
+                sw = _DummySearchWin(db)
+                remote_hits = [
+                    {"id": "org.remote.Verified", "name": "Photo Tool", "verified": True},
+                    {"id": "org.remote.Unverified", "name": "Photo Draft", "verified": False},
+                ]
+                merged_all = sw._merge_remote_search_results([], remote_hits, verified_only=False)
+                self.assertEqual({m["id"] for m in merged_all}, {"org.remote.Verified", "org.remote.Unverified"})
+                merged_ver = sw._merge_remote_search_results([], remote_hits, verified_only=True)
+                self.assertEqual([m["id"] for m in merged_ver], ["org.remote.Verified"])
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()
