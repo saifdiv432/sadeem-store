@@ -2090,7 +2090,8 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
             return contextlib.nullcontext()
 
         import contextlib
-        with unittest.mock.patch("utils.socket.create_connection", side_effect=_fake_conn):
+        with unittest.mock.patch("gi.repository.Gio.NetworkMonitor.get_default", return_value=None), \
+             unittest.mock.patch("utils.socket.create_connection", side_effect=_fake_conn):
             self.assertTrue(is_network_reachable())
         self.assertGreaterEqual(len(calls), 2)
 
