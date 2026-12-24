@@ -2216,6 +2216,28 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_v116_nvidia_install_skips_pre_reboot_akmods_and_catalog_settings_name(self):
+        cat = load_catalog()
+        sys_app = next(a for a in cat.get("sadeem_apps", []) if a["id"] == "sadeem-system")
+        self.assertEqual(sys_app["name"], "Sadeem Settings")
+        self.assertEqual(sys_app["name_ar"], "إعدادات سديم")
+
+        ran: list[list[str]] = []
+
+        def _fake_stream(argv, **_kw):
+            ran.append(list(argv))
+            return (0, "Changes queued for next boot.")
+
+        drv = DriversBackend(
+            cmd_runner=lambda argv, _t: subprocess.CompletedProcess(argv, 0, stdout='{"transaction": null}', stderr=""),
+            streaming_runner=_fake_stream,
+        )
+        ctx = _DummyTaskContext()
+        res = drv.install_drivers(["akmod-nvidia", "xorg-x11-drv-nvidia-cuda"], ctx, needs_nvidia_kargs=True, needs_akmods=True)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["reboot_required"])
+        self.assertFalse(any("akmods" in cmd for cmd in ran), f"Unexpected pre-reboot akmods call: {ran}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -580,6 +580,25 @@ class DriversBackend:
             "nvidia_state": nvidia_state,
         }
 
+    def _prepare_ostree_transaction(self, task_ctx: Any) -> None:
+        """Clear or wait briefly for read-only rpm-ostree checks (e.g. refresh-md / --check) before mutating."""
+        if not shutil.which("rpm-ostree"):
+            return
+        try:
+            res = self._run_sync(["rpm-ostree", "status", "--json"], 8)
+            if res.returncode != 0 or not (res.stdout or "").strip():
+                return
+            data = json.loads(res.stdout)
+            tx = data.get("transaction")
+            if not tx:
+                return
+            tx_text = (" ".join(str(x) for x in tx if x is not None) if isinstance(tx, (list, tuple)) else str(tx)).strip().lower()
+            if tx_text and tx_text != "none" and any(k in tx_text for k in ("--check", "refresh-md", "refreshmd")):
+                task_ctx.log("Cancelling background rpm-ostree metadata check before driver transaction...")
+                self._run_sync(["rpm-ostree", "cancel"], 8)
+        except Exception:
+            pass
+
     def install_drivers(
         self,
         packages: list[str],
@@ -593,6 +612,7 @@ class DriversBackend:
         if not valid_pkgs:
             raise ValueError("No valid driver packages specified")
 
+        self._prepare_ostree_transaction(task_ctx)
         task_ctx.log(f"Installing driver packages via pkexec rpm-ostree: {', '.join(valid_pkgs)}")
         rc, out = self._streaming_runner(
             ["pkexec", "rpm-ostree", "install", "-y", "--idempotent", *valid_pkgs],
@@ -602,7 +622,7 @@ class DriversBackend:
         if rc != 0:
             raise RuntimeError(f"Driver installation failed ({rc}): {out.splitlines()[-1] if out else ''}")
 
-        task_ctx.set_progress(0.65)
+        task_ctx.set_progress(0.75)
 
         if needs_nvidia_kargs:
             task_ctx.log("Applying NVIDIA kernel arguments...")
@@ -621,23 +641,20 @@ class DriversBackend:
             if rc_k != 0:
                 raise RuntimeError(f"Failed to set NVIDIA kargs ({rc_k}): {out_k.splitlines()[-1] if out_k else ''}")
 
-        task_ctx.set_progress(0.85)
+        task_ctx.set_progress(0.95)
 
         if needs_akmods:
-            task_ctx.log("Building kernel modules (akmods --force)...")
-            rc_ak, out_ak = self._streaming_runner(
-                ["pkexec", "akmods", "--force"],
-                on_line=task_ctx.log,
-                cancel_event=task_ctx.cancel_event,
-            )
-            if rc_ak != 0:
-                raise RuntimeError(f"akmods build failed ({rc_ak}): {out_ak.splitlines()[-1] if out_ak else ''}")
+            # On rpm-ostree / Silverblue, akmod-* packages are staged and compiled inside
+            # the next-boot deployment during `rpm-ostree install`; invoking `akmods --force`
+            # on the currently booted tree before reboot fails when akmods is not yet present.
+            task_ctx.log("Kernel module (akmod) staged in next-boot deployment; reboot required to activate.")
 
         task_ctx.set_progress(1.0)
         return {"ok": True, "reboot_required": True}
 
     def fix_nvidia_kargs(self, task_ctx: Any) -> dict[str, Any]:
-        """Apply NVIDIA kargs and rebuild akmods via pkexec without error masking."""
+        """Apply NVIDIA kargs and rebuild akmods (when present on booted tree) via pkexec."""
+        self._prepare_ostree_transaction(task_ctx)
         rc_k, out_k = self._streaming_runner(
             [
                 "pkexec",
@@ -653,13 +670,14 @@ class DriversBackend:
         if rc_k != 0:
             raise RuntimeError(f"rpm-ostree kargs failed ({rc_k}): {out_k.splitlines()[-1] if out_k else ''}")
 
-        rc_ak, out_ak = self._streaming_runner(
-            ["pkexec", "akmods", "--force"],
-            on_line=task_ctx.log,
-            cancel_event=task_ctx.cancel_event,
-        )
-        if rc_ak != 0:
-            raise RuntimeError(f"akmods failed ({rc_ak}): {out_ak.splitlines()[-1] if out_ak else ''}")
+        if shutil.which("akmods"):
+            rc_ak, out_ak = self._streaming_runner(
+                ["pkexec", "akmods", "--force"],
+                on_line=task_ctx.log,
+                cancel_event=task_ctx.cancel_event,
+            )
+            if rc_ak != 0:
+                raise RuntimeError(f"akmods failed ({rc_ak}): {out_ak.splitlines()[-1] if out_ak else ''}")
 
         return {"ok": True, "reboot_required": True}
 
@@ -669,6 +687,7 @@ class DriversBackend:
         if not valid_pkgs:
             raise ValueError("No valid driver packages to uninstall")
 
+        self._prepare_ostree_transaction(task_ctx)
         rc, out = self._streaming_runner(
             ["pkexec", "rpm-ostree", "uninstall", *valid_pkgs],
             on_line=task_ctx.log,

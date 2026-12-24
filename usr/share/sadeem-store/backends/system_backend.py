@@ -823,7 +823,10 @@ class SystemBackend:
                 fw_out = ((res_fw.stdout or "") + "\n" + (res_fw.stderr or "")).strip()
                 if res_fw.returncode not in (0, 2):
                     err_fw = fw_out.splitlines()[-1].strip() if fw_out else f"fwupdmgr exit {res_fw.returncode}"
-                    raise RuntimeError(t("updates_sys_failed", detail=err_fw))
+                    if reboot_needed:
+                        task_ctx.log(f"[warning] Firmware update skipped after OS upgrade succeeded: {err_fw}")
+                    else:
+                        raise RuntimeError(t("updates_sys_failed", detail=err_fw))
                 if res_fw.returncode == 0 and "successfully installed" in (res_fw.stdout or "").lower():
                     reboot_needed = True
             elif shutil.which("fwupdmgr") is not None:
@@ -834,7 +837,10 @@ class SystemBackend:
                 )
                 if rc_fw not in (0, 2):
                     err_fw = out_fw.splitlines()[-1].strip() if out_fw.strip() else f"fwupdmgr exit {rc_fw}"
-                    raise RuntimeError(t("updates_sys_failed", detail=err_fw))
+                    if reboot_needed:
+                        task_ctx.log(f"[warning] Firmware update skipped after OS upgrade succeeded: {err_fw}")
+                    else:
+                        raise RuntimeError(t("updates_sys_failed", detail=err_fw))
                 if rc_fw == 0 and "successfully installed" in out_fw.lower():
                     reboot_needed = True
 

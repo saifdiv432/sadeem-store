@@ -14,12 +14,12 @@
   "sadeem_apps": [
     {
       "id": "sadeem-system",
-      "name": "Sadeem System",
-      "name_ar": "نظام سديم",
-      "summary": "Unified control center for updates, theme colors, GPU drivers, and containers",
-      "summary_ar": "مركز تحكم موحّد لتحديثات النظام وتخصيص الألوان وتعريفات الرسوميات والحاويات",
-      "description": "The core control center of Sadeem OS. Manage atomic rpm-ostree system updates, rollback deployments, accent colors, NVIDIA/hardware drivers, Sadeem Box containers, and Sadeem Bar / Menu settings.",
-      "description_ar": "مركز التحكم الرئيسي لتوزيعة سديم. يدير تحديثات النظام الذرية، والرجوع للإصدار السابق، وألوان الواجهة، وتعريفات الرسوميات والعتاد، وحاويات سديم، وإعدادات الشريط والقائمة.",
+      "name": "Sadeem Settings",
+      "name_ar": "إعدادات سديم",
+      "summary": "Unified settings center for appearance, desktop, bar, menu, hardware, privacy, and atomic recovery",
+      "summary_ar": "مركز إعدادات موحّد للمظهر وسطح المكتب والشريط والقائمة والعتاد والخصوصية والتعافي الذري",
+      "description": "The unified settings center of Sadeem OS. Customize desktop appearance, accent colors, Sadeem Bar & Menu layouts, network, bluetooth, displays, audio, power, apps, privacy, and atomic rpm-ostree recovery.",
+      "description_ar": "مركز الإعدادات الموحّد لتوزيعة سديم. خصّص المظهر وألوان التمييز وشكل شريط وقائمة سديم، وإعدادات الشبكة والبلوتوث والشاشات والصوت والطاقة والتطبيقات والخصوصية والتعافي الذري.",
       "backend": "system",
       "component_type": "app",
       "runnable": true,

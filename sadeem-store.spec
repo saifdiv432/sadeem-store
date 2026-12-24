@@ -1,5 +1,5 @@
 Name:           sadeem-store
-Version:        %{?pkg_version}%{!?pkg_version:1.1.5}
+Version:        %{?pkg_version}%{!?pkg_version:1.1.6}
 Release:        1
 Summary:        Sadeem Store — Modern Software Center for Sadeem OS (GTK4 + Libadwaita)
 License:        GPL-3.0-or-later
@@ -73,6 +73,11 @@ gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 %{_prefix}/lib/systemd/user/timers.target.wants/sadeem-store-check.timer
 
 %changelog
+* Thu Dec 24 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.1.6-1
+- Fix NVIDIA driver installation failing on fresh Silverblue installs by removing premature pre-reboot `akmods --force` invocation and clearing read-only rpm-ostree checks before driver transactions
+- Prevent non-fatal fwupdmgr failures from failing a succeeded rpm-ostree OS upgrade
+- Rename Sadeem System catalog entry to Sadeem Settings (إعدادات سديم)
+
 * Fri Dec 04 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.4-1
 - Detect OCI image updates accurately via `skopeo inspect --no-tags` comparing remote Digest against booted and staged digests (with rpm-ostree upgrade --check fallback) and add `Requires: skopeo`
 - Implement lazy page loading and shared ThreadPoolExecutor background dispatching across Store pages for instant zero-freeze navigation
