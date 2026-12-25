@@ -109,6 +109,53 @@ class DistroboxBackend:
     def is_installed(self, app_id: str) -> bool:
         return app_id in self.list_installed()
 
+    def check_updates(self, catalog_apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Check for available package updates inside Distrobox containers for installed rpm/deb recipes."""
+        installed = self.list_installed()
+        if not installed:
+            return []
+        by_id = {str(a.get("id")): a for a in catalog_apps}
+        updates: list[dict[str, Any]] = []
+        # Group installed rpm_deb apps by container_name so we only enter each container once
+        by_box: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for aid, entry in installed.items():
+            if entry.get("recipe_type") != "rpm_deb":
+                continue
+            cname = str(entry.get("container_name") or "").strip()
+            pkg = str(entry.get("package_name") or "").strip()
+            if cname and pkg:
+                by_box.setdefault(cname, []).append((aid, entry))
+        for cname, entries in by_box.items():
+            if not self.container_exists(cname):
+                continue
+            pkgs = [str(e.get("package_name")) for _, e in entries if e.get("package_name")]
+            if not pkgs:
+                continue
+            try:
+                res = self._run_sync(["distrobox", "enter", cname, "--", "dnf", "check-update", "-q", *pkgs], 35)
+                # dnf check-update returns 100 when updates are available
+                if res.returncode == 100 and res.stdout:
+                    avail_lines = res.stdout.splitlines()
+                    for aid, entry in entries:
+                        pname = str(entry.get("package_name") or "")
+                        for ln in avail_lines:
+                            parts = ln.split()
+                            if parts and parts[0].split(".", 1)[0] == pname:
+                                cat_app = by_id.get(aid, {})
+                                updates.append({
+                                    "id": aid,
+                                    "name": cat_app.get("name") or entry.get("name") or aid,
+                                    "name_ar": cat_app.get("name_ar") or "",
+                                    "backend": "distrobox",
+                                    "source_label": "Distrobox",
+                                    "new_version": parts[1] if len(parts) > 1 else "latest",
+                                    "version": entry.get("version") or "",
+                                })
+                                break
+            except Exception:
+                continue
+        return updates
+
     def container_exists(self, container_name: str) -> bool:
         cname = validate_container_name(container_name)
         try:
@@ -182,7 +229,7 @@ class DistroboxBackend:
 
         meta = app_entry.get("metadata") or {}
         cname = validate_container_name(str(meta.get("container_name") or "davincibox"))
-        image = str(meta.get("container_image") or "quay.io/fedora/fedora:41")
+        image = str(meta.get("container_image") or "quay.io/fedora/fedora:45")
         export_app = str(meta.get("export_app") or "davinci-resolve")
 
         task_ctx.set_progress(0.08)
@@ -269,7 +316,7 @@ class DistroboxBackend:
 
         meta = app_entry.get("metadata") or {}
         cname = validate_container_name(str(meta.get("container_name") or "sadeem-box"))
-        image = str(meta.get("container_image") or "registry.fedoraproject.org/fedora-toolbox:41")
+        image = str(meta.get("container_image") or "registry.fedoraproject.org/fedora-toolbox:45")
         pkg_fmt = str(meta.get("package_format") or "rpm").lower()
         export_app = str(meta.get("export_app") or app_id)
         pkg_name = str(meta.get("package_name") or export_app)
@@ -289,10 +336,12 @@ class DistroboxBackend:
             elif pkg_url:
                 ext = ".deb" if pkg_fmt == "deb" else ".rpm"
                 pkg_file = os.path.join(tmpdir, f"{app_id}{ext}")
+                expected_sha = str(app_entry.get("expected_sha256") or "").strip() or None
                 task_ctx.log(f"Downloading {pkg_url}...")
                 download_file_verified(
                     pkg_url,
                     pkg_file,
+                    expected_sha256=expected_sha,
                     on_progress=lambda dl, tot, spd: task_ctx.set_progress(
                         0.25 + (0.45 * (dl / tot)) if tot > 0 else 0.4,
                         speed_mbps=spd,
@@ -301,6 +350,12 @@ class DistroboxBackend:
                     ),
                     cancel_event=task_ctx.cancel_event,
                 )
+                if pkg_fmt == "rpm":
+                    rc_chk, out_chk = self._run_in_container(cname, ["rpm", "-K", "--nosignature", pkg_file], task_ctx)
+                    if rc_chk != 0:
+                        raise RuntimeError(
+                            f"Downloaded RPM integrity check failed ({rc_chk}): {out_chk.splitlines()[-1] if out_chk else ''}"
+                        )
             else:
                 raise RuntimeError(f"No package URL or local file provided for {app_id}")
 

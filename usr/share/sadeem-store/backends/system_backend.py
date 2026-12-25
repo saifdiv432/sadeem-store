@@ -879,10 +879,12 @@ class SystemBackend:
         self,
         *,
         flatpak_lister: Optional[Callable[[], list[dict[str, Any]]]] = None,
+        extra_app_lister: Optional[Callable[[], list[dict[str, Any]]]] = None,
+        check_firmware: bool = False,
         notifier: Optional[Callable[[str, str], None]] = None,
     ) -> dict[str, Any]:
         """
-        Quietly check OS image and Flatpak updates for timer notifications.
+        Quietly check OS image, firmware, Flatpak, and extra app updates for timer notifications.
         Silently exits if any rpm-ostree transaction is active or if a reboot is pending.
         Never computes or displays full OCI container image size.
         """
@@ -896,6 +898,13 @@ class SystemBackend:
         if self.has_rpm_ostree():
             res_img = self._check_ostree_image_update(status_data=status_data)
             sys_avail = bool(res_img.get("available"))
+        if check_firmware and not sys_avail:
+            try:
+                fw_upds = self.list_firmware_updates()
+                if fw_upds:
+                    sys_avail = True
+            except Exception:
+                pass
 
         app_count = 0
         if flatpak_lister is not None:
@@ -913,6 +922,12 @@ class SystemBackend:
                     app_count = len([ln for ln in res_fp.stdout.splitlines() if ln.strip()])
             except Exception:
                 app_count = 0
+
+        if extra_app_lister is not None:
+            try:
+                app_count += len(extra_app_lister() or [])
+            except Exception:
+                pass
 
         if not sys_avail and app_count <= 0:
             return {"skipped": "up_to_date", "notified": False}

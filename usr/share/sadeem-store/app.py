@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -643,6 +644,17 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             seen_ids.add(rid)
         return merged[:limit]
 
+    @staticmethod
+    def _is_system_app_present(app: dict[str, Any]) -> bool:
+        """Check whether a system-bundled component is actually present on disk."""
+        check_paths = app.get("check_paths") or []
+        if check_paths:
+            return any(os.path.exists(str(p)) for p in check_paths)
+        exe = str(app.get("exec") or "").strip()
+        if exe:
+            return os.path.exists(exe) or bool(shutil.which(os.path.basename(exe)))
+        return True
+
     def _all_installed_ids(self) -> set[str]:
         ids = (
             set(self._installed_flatpaks.keys())
@@ -650,7 +662,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             | set(self._installed_distrobox.keys())
         )
         for app in self.catalog_items:
-            if app.get("backend") == "system":
+            if app.get("backend") == "system" and self._is_system_app_present(app):
                 ids.add(str(app["id"]))
             elif app.get("backend") == "github" and self.github.is_installed(app):
                 ids.add(str(app["id"]))
@@ -778,7 +790,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             seen.add(aid)
 
         for app in self.catalog_items:
-            if app.get("backend") == "system" and str(app["id"]) not in seen:
+            if app.get("backend") == "system" and str(app["id"]) not in seen and self._is_system_app_present(app):
                 merged.append(dict(app))
                 seen.add(str(app["id"]))
 
@@ -1225,7 +1237,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 fp_upds = self.flatpak.list_updates()
                 fp_err = str(getattr(self.flatpak, "last_updates_error", "") or "")
                 gh_upds = self.github.check_updates(self.catalog_items)
-                self._app_updates = fp_upds + gh_upds
+                dbox_upds = self.distrobox.check_updates(self.catalog_items)
+                self._app_updates = fp_upds + gh_upds + dbox_upds
                 apps_active = self._has_active_app_updates()
             except Exception as exc:
                 fp_err = str(exc)
@@ -1439,6 +1452,31 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._toast_overlay.add_toast(Adw.Toast.new(text))
 
     def _on_close_request(self, *_args: Any) -> bool:
+        if not getattr(self, "_force_closing", False) and self.queue_mgr.active_count() > 0:
+            heading = "توجد عمليات تثبيت أو تحديث جارية" if is_rtl() else "Active Operations in Progress"
+            body = (
+                "إغلاق المتجر الآن سيوقف عمليات التثبيت أو التحديث النشطة فوراً. هل تريد البقاء مفتوحاً حتى تكتمل؟"
+                if is_rtl()
+                else "Closing Sadeem Store now will cancel active installations or system updates. Keep the window open until they finish?"
+            )
+            stay_lbl = "البقاء مفتوحاً" if is_rtl() else "Keep Open"
+            quit_lbl = "إلغاء العمليات والإغلاق" if is_rtl() else "Cancel & Close"
+            if hasattr(Adw, "AlertDialog"):
+                dlg = Adw.AlertDialog.new(heading, body)
+                dlg.add_response("stay", stay_lbl)
+                dlg.add_response("quit", quit_lbl)
+                dlg.set_response_appearance("quit", Adw.ResponseAppearance.DESTRUCTIVE)
+                dlg.set_default_response("stay")
+                dlg.set_close_response("stay")
+
+                def _on_resp(_d: Any, resp: str) -> None:
+                    if resp == "quit":
+                        self._force_closing = True
+                        self.close()
+
+                dlg.connect("response", _on_resp)
+                dlg.present(self)
+                return True
         self._closing = True
         self._explore_page.stop_carousel_timer()
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -1501,7 +1539,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         db = StoreDB()
         try:
             fp = FlatpakBackend(db)
-            sb.run_background_update_check(flatpak_lister=fp.list_updates)
+            gh = GitHubBackend(db)
+            cat_items = flatten_catalog_apps(load_catalog())
+            sb.run_background_update_check(
+                flatpak_lister=fp.list_updates,
+                extra_app_lister=lambda: gh.check_updates(cat_items),
+                check_firmware=True,
+            )
         finally:
             db.close()
         return 0

@@ -172,22 +172,28 @@ class GitHubBackend:
                         notes = str(rel.get("body") or "").strip()
                         assets = rel.get("assets") or []
                         sha_map: dict[str, str] = {}
+                        checksum_assets: list[dict[str, Any]] = []
                         for asset in assets:
                             aname = str(asset.get("name") or "")
                             digest = str(asset.get("digest") or "")
                             if digest.startswith("sha256:"):
                                 sha_map[aname] = digest.split(":", 1)[1].strip()
+                            if re.search(r"(sha256sums|checksums|\.sha256(\.txt)?$)", aname, re.IGNORECASE):
+                                checksum_assets.append(asset)
                         for asset in assets:
                             aname = str(asset.get("name") or "")
                             if re.search(pattern, aname, re.IGNORECASE):
                                 dl_url = str(asset.get("browser_download_url") or "")
                                 if dl_url:
+                                    resolved_sha = sha_map.get(aname, "")
+                                    if not resolved_sha and checksum_assets:
+                                        resolved_sha = self._lookup_sha256_from_assets(aname, checksum_assets)
                                     return {
                                         "version": tag or fallback_ver,
                                         "url": dl_url,
                                         "asset_name": aname,
                                         "size": int(asset.get("size") or 0),
-                                        "sha256": sha_map.get(aname, ""),
+                                        "sha256": resolved_sha,
                                         "notes": notes,
                                         "published_at": str(rel.get("published_at") or ""),
                                     }
@@ -203,6 +209,34 @@ class GitHubBackend:
             "notes": "",
             "published_at": "",
         }
+
+    def _lookup_sha256_from_assets(self, target_name: str, checksum_assets: list[dict[str, Any]]) -> str:
+        """Fetch SHA256SUMS / *.sha256 release asset text and extract matching SHA-256 hex digest."""
+        for ca in checksum_assets:
+            dl_url = str(ca.get("browser_download_url") or "")
+            cname = str(ca.get("name") or "")
+            if not dl_url:
+                continue
+            try:
+                req = urllib.request.Request(dl_url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    raw = resp.read(256 * 1024).decode("utf-8", errors="replace")
+                for line in raw.splitlines():
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    m = re.match(r"^([0-9a-fA-F]{64})(?:\s+\*?(.+))?$", line)
+                    if not m:
+                        continue
+                    digest, fname = m.group(1).lower(), (m.group(2) or "").strip()
+                    if fname:
+                        if os.path.basename(fname) == target_name:
+                            return digest
+                    elif cname.lower().startswith(target_name.lower()):
+                        return digest
+            except Exception:
+                continue
+        return ""
 
     def check_updates(self, catalog_apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Check installed user-space GitHub apps against latest releases."""

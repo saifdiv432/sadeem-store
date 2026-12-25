@@ -278,21 +278,22 @@ def _apply_pixbuf_to_widget(path: str, widget: Any, width: int, height: int) -> 
         if tex is not None:
             _TEXTURE_CACHE.move_to_end(cache_key)
         else:
-            if not path.lower().endswith(".svg") and hasattr(Gdk.Texture, "new_from_filename"):
+            if width > 0 and height > 0:
+                # Decode scaled to 2x target bounds so 4K screenshots never bloat _TEXTURE_CACHE RAM
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, width * 2, height * 2, True)
+                tex = Gdk.Texture.new_for_pixbuf(pb)
+            elif not path.lower().endswith(".svg") and hasattr(Gdk.Texture, "new_from_filename"):
                 tex = Gdk.Texture.new_from_filename(path)
             else:
-                if width > 0 and height > 0:
-                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, width, height, True)
-                else:
-                    pb = GdkPixbuf.Pixbuf.new_from_file(path)
+                pb = GdkPixbuf.Pixbuf.new_from_file(path)
                 tex = Gdk.Texture.new_for_pixbuf(pb)
             _TEXTURE_CACHE[cache_key] = tex
             if len(_TEXTURE_CACHE) > _TEXTURE_CACHE_MAX:
                 _TEXTURE_CACHE.popitem(last=False)
         if hasattr(widget, "set_from_paintable"):
             widget.set_from_paintable(tex)
-            if hasattr(widget, "set_pixel_size") and max(width, height) > 0:
-                widget.set_pixel_size(max(width, height))
+            if hasattr(widget, "set_pixel_size") and width > 0 and width == height:
+                widget.set_pixel_size(width)
             return True
         if hasattr(widget, "set_paintable"):
             widget.set_paintable(tex)
@@ -402,7 +403,7 @@ def find_embedded_icon_path(
         for ext in (".png", ".svg"):
             candidates.append(os.path.join(embedded_dir, f"{app_id}{ext}"))
     for cand in candidates:
-        if cand and os.path.isfile(cand):
+        if cand and os.path.isfile(cand) and os.path.getsize(cand) > 0:
             return cand
     return ""
 
@@ -648,16 +649,19 @@ def show_uninstall_dialog(
     heading = t("uninstall_dialog_title", name=name)
     body = t("uninstall_dialog_body")
 
-    chk = Gtk.CheckButton(label=t("uninstall_delete_data"))
-    chk.set_margin_top(8)
+    supports_delete_data = str(app.get("backend") or "flatpak").lower() == "flatpak"
+    chk = Gtk.CheckButton(label=t("uninstall_delete_data")) if supports_delete_data else None
+    if chk is not None:
+        chk.set_margin_top(8)
 
     def _handle(response: str) -> None:
         if response == "uninstall":
-            on_confirm(chk.get_active())
+            on_confirm(chk.get_active() if chk is not None else False)
 
     if hasattr(Adw, "AlertDialog"):
         dlg = Adw.AlertDialog.new(heading, body)
-        dlg.set_extra_child(chk)
+        if chk is not None:
+            dlg.set_extra_child(chk)
         dlg.add_response("cancel", t("btn_cancel"))
         dlg.add_response("uninstall", t("uninstall_confirm"))
         dlg.set_response_appearance("uninstall", Adw.ResponseAppearance.DESTRUCTIVE)
@@ -667,7 +671,8 @@ def show_uninstall_dialog(
         dlg.present(parent)
     else:
         dlg = Adw.MessageDialog(transient_for=parent, modal=True, heading=heading, body=body)
-        dlg.set_extra_child(chk)
+        if chk is not None:
+            dlg.set_extra_child(chk)
         dlg.add_response("cancel", t("btn_cancel"))
         dlg.add_response("uninstall", t("uninstall_confirm"))
         dlg.set_response_appearance("uninstall", Adw.ResponseAppearance.DESTRUCTIVE)

@@ -30,7 +30,7 @@
       "desktop_id": "org.sadeem.System",
       "repo": "saifdiv432/sadeem-system",
       "repo_url": "https://github.com/saifdiv432/sadeem-system",
-      "version": "1.0.2",
+      "version": "2.1.7",
       "license": "GPL-3.0-or-later",
       "verified": true,
       "featured": true
@@ -46,7 +46,10 @@
       "backend": "system",
       "component_type": "extension",
       "runnable": false,
-      "settings_cmd": ["/usr/bin/sadeem-system", "--tab=bar"],
+      "settings_cmd": [
+        "/usr/bin/sadeem-system",
+        "--tab=bar"
+      ],
       "source_label": "Sadeem OS",
       "category": "System",
       "icon": "preferences-desktop-display-symbolic",
@@ -58,7 +61,7 @@
       ],
       "repo": "saifdiv432/sadeem-bar",
       "repo_url": "https://github.com/saifdiv432/sadeem-bar",
-      "version": "1.0.5",
+      "version": "1.2.2",
       "license": "GPL-3.0-or-later",
       "verified": true
     },
@@ -73,7 +76,10 @@
       "backend": "system",
       "component_type": "extension",
       "runnable": false,
-      "settings_cmd": ["/usr/bin/sadeem-system", "--tab=menu"],
+      "settings_cmd": [
+        "/usr/bin/sadeem-system",
+        "--tab=menu"
+      ],
       "source_label": "Sadeem OS",
       "category": "System",
       "icon": "view-app-grid-symbolic",
@@ -85,7 +91,7 @@
       ],
       "repo": "saifdiv432/sadeem-menu",
       "repo_url": "https://github.com/saifdiv432/sadeem-menu",
-      "version": "1.0.1",
+      "version": "1.2.5",
       "license": "GPL-3.0-or-later",
       "verified": true
     },
@@ -104,10 +110,10 @@
       "category": "Graphics",
       "icon": "sadeem-capture",
       "exec": "/usr/bin/sadeem-capture",
-      "desktop_id": "sadeem-capture",
+      "desktop_id": "org.sadeem.Capture",
       "repo": "saifdiv432/sadeem-capture",
       "repo_url": "https://github.com/saifdiv432/sadeem-capture",
-      "version": "1.0.1",
+      "version": "1.0.3",
       "license": "GPL-3.0-or-later",
       "verified": true
     },
@@ -129,7 +135,7 @@
       "desktop_id": "sadeem-ai-manager",
       "repo": "saifdiv432/sadeem-ai-manager",
       "repo_url": "https://github.com/saifdiv432/sadeem-ai-manager",
-      "version": "1.0.1",
+      "version": "1.0.3",
       "license": "GPL-3.0-or-later",
       "verified": true
     },
@@ -151,7 +157,7 @@
       "desktop_id": "sadeem-gallery",
       "repo": "saifdiv432/sadeem-gallery",
       "repo_url": "https://github.com/saifdiv432/sadeem-gallery",
-      "version": "1.0.1",
+      "version": "1.0.3",
       "license": "GPL-3.0-or-later",
       "verified": true
     },
@@ -173,7 +179,7 @@
       "desktop_id": "sadeem-video",
       "repo": "saifdiv432/sadeem-video",
       "repo_url": "https://github.com/saifdiv432/sadeem-video",
-      "version": "1.0.1",
+      "version": "1.0.3",
       "license": "GPL-3.0-or-later",
       "verified": true
     },
@@ -195,7 +201,7 @@
       "desktop_id": "org.sadeem.VideoEditor",
       "repo": "saifdiv432/sadeem-video-editor",
       "repo_url": "https://github.com/saifdiv432/sadeem-video-editor",
-      "version": "1.0.1",
+      "version": "1.0.3",
       "license": "GPL-3.0-or-later",
       "verified": true
     },
@@ -243,7 +249,7 @@
       ],
       "repo": "saifdiv432/sadeem-atomic-tools",
       "repo_url": "https://github.com/saifdiv432/sadeem-atomic-tools",
-      "version": "1.0.1",
+      "version": "1.0.6",
       "license": "GPL-3.0-or-later",
       "verified": true
     }
@@ -346,7 +352,7 @@
         "recipe_type": "davinci_resolve",
         "guided_installer": true,
         "container_name": "davincibox",
-        "container_image": "quay.io/fedora/fedora:41",
+        "container_image": "quay.io/fedora/fedora:45",
         "export_app": "davinci-resolve",
         "download_page_url": "https://www.blackmagicdesign.com/products/davinciresolve",
         "requirements": "NVIDIA/AMD GPU + Blackmagic Linux .zip",
@@ -379,7 +385,7 @@
         "recipe_type": "rpm_deb",
         "package_format": "rpm",
         "container_name": "sadeem-box",
-        "container_image": "registry.fedoraproject.org/fedora-toolbox:41",
+        "container_image": "registry.fedoraproject.org/fedora-toolbox:45",
         "package_url": "https://code.visualstudio.com/sha/download?build=stable&os=linux-rpm-x64",
         "export_app": "code",
         "package_name": "code"
@@ -411,7 +417,7 @@
         "recipe_type": "rpm_deb",
         "package_format": "rpm",
         "container_name": "sadeem-box",
-        "container_image": "registry.fedoraproject.org/fedora-toolbox:41",
+        "container_image": "registry.fedoraproject.org/fedora-toolbox:45",
         "package_url": "https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm",
         "export_app": "google-chrome",
         "package_name": "google-chrome-stable"
@@ -546,7 +552,12 @@
       "id": "org.mozilla.firefox",
       "name": "Firefox",
       "name_ar": "فيرفوكس",
-      "keywords": ["فيرفكس", "متصفح", "browser", "firefox"],
+      "keywords": [
+        "فيرفكس",
+        "متصفح",
+        "browser",
+        "firefox"
+      ],
       "summary": "Fast, private, and secure web browser",
       "summary_ar": "متصفح الويب السريع والآمن",
       "backend": "flatpak",

@@ -14,7 +14,7 @@ from gi.repository import Adw, GLib, Gtk
 
 from backends.drivers_backend import DriversBackend
 from backends.queue_manager import QueueManager, QueueTask
-from i18n import t
+from i18n import is_rtl, t
 from ui.widgets import safe_icon_name
 
 
@@ -342,6 +342,17 @@ class DriversPage(Gtk.ScrolledWindow):
         entry.set_property("placeholder-text", t("drivers_mok_placeholder"))
         box.append(entry)
 
+        confirm_entry = Gtk.PasswordEntry()
+        confirm_entry.set_show_peek_icon(True)
+        confirm_entry.set_property("placeholder-text", t("drivers_mok_confirm"))
+        box.append(confirm_entry)
+
+        err_lbl = Gtk.Label(label="", xalign=0)
+        err_lbl.set_wrap(True)
+        err_lbl.add_css_class("error")
+        err_lbl.set_visible(False)
+        box.append(err_lbl)
+
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btn_row.set_halign(Gtk.Align.END)
         cancel_btn = Gtk.Button(label=t("btn_cancel"))
@@ -374,8 +385,26 @@ class DriversPage(Gtk.ScrolledWindow):
 
         def _submit(*_a: Any) -> None:
             pw = entry.get_text()
+            pw2 = confirm_entry.get_text()
             if len(pw) < 8:
-                self.on_toast(t("drivers_mok_dialog_body"))
+                err_lbl.set_label(t("drivers_mok_dialog_body"))
+                err_lbl.set_visible(True)
+                return
+            if not all(32 <= ord(ch) <= 126 for ch in pw):
+                err_lbl.set_label(
+                    "يجب كتابة كلمة المرور بأحرف أو أرقام إنجليزية فقط (US-ASCII) لأن شاشة UEFI عند الإقلاع لا تدعم العربية."
+                    if is_rtl()
+                    else "Password must use English letters/digits (US-ASCII) only because UEFI MOK Manager does not support non-ASCII keyboards at boot."
+                )
+                err_lbl.set_visible(True)
+                return
+            if pw != pw2:
+                err_lbl.set_label(
+                    "كلمتا المرور غير متطابقتين."
+                    if is_rtl()
+                    else "Passwords do not match."
+                )
+                err_lbl.set_visible(True)
                 return
             close_fn()
             self.queue_mgr.enqueue(
@@ -392,7 +421,8 @@ class DriversPage(Gtk.ScrolledWindow):
             )
 
         ok_btn.connect("clicked", _submit)
-        entry.connect("activate", _submit)
+        entry.connect("activate", lambda *_a: confirm_entry.grab_focus())
+        confirm_entry.connect("activate", _submit)
 
         if hasattr(Adw, "Dialog"):
             dlg.present(parent)

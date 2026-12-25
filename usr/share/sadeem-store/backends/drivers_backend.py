@@ -728,6 +728,8 @@ class DriversBackend:
         """
         if not isinstance(mok_password, str) or len(mok_password) < 8:
             raise ValueError("MOK password must be at least 8 characters")
+        if not all(32 <= ord(ch) <= 126 for ch in mok_password):
+            raise ValueError("MOK password must contain only printable US-ASCII English characters/digits (UEFI MOK Manager requirement)")
 
         if not os.path.exists(MOK_CERT_PATH):
             task_ctx.log("Generating akmods Secure Boot signing key...")
