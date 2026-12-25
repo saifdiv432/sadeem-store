@@ -2471,6 +2471,11 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
             self.assertFalse(dp._task_progress_bar.get_visible())
             self.assertIn("Network timeout", dp._task_status_lbl.get_text())
 
+        # Verify concise External Apps sidebar label across locales
+        from i18n import TRANSLATIONS
+        self.assertEqual(TRANSLATIONS["ar"]["nav_external"], "تطبيقات خارجية")
+        self.assertEqual(TRANSLATIONS["en"]["nav_external"], "External Apps")
+
 
 if __name__ == "__main__":
     unittest.main()
