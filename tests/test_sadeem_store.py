@@ -2476,6 +2476,41 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
         self.assertEqual(TRANSLATIONS["ar"]["nav_external"], "تطبيقات خارجية")
         self.assertEqual(TRANSLATIONS["en"]["nav_external"], "External Apps")
 
+        # Verify v1.2.2 AppImage FUSE2 auto-fallback wrapper, unified pill buttons, and Official source badge
+        from ui.widgets import SADEEM_STORE_CSS, build_source_badge
+        self.assertIn(".sadeem-secondary-btn", SADEEM_STORE_CSS)
+        self.assertIn(".sadeem-destructive-btn", SADEEM_STORE_CSS)
+        with open(os.path.join(SHARE_DIR, "ui", "details_page.py"), "r", encoding="utf-8") as f:
+            dp_src = f.read()
+        self.assertIn("sadeem-destructive-btn", dp_src)
+        self.assertIn("sadeem-secondary-btn", dp_src)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db2 = StoreDB(os.path.join(tmpdir, "s.db"))
+            try:
+                gb = GitHubBackend(
+                    db2,
+                    base_dir=os.path.join(tmpdir, "base"),
+                    desktop_dir=os.path.join(tmpdir, "apps"),
+                    icons_dir=os.path.join(tmpdir, "icons"),
+                )
+                app_dir = os.path.join(tmpdir, "base", "apps", "antigravity")
+                os.makedirs(app_dir, exist_ok=True)
+                fake_ai = os.path.join(app_dir, "Antigravity.AppImage")
+                with open(fake_ai, "wb") as f:
+                    f.write(b"\x7fELF")
+                dpath = gb._create_desktop_entry(
+                    {"id": "antigravity", "name": "Google Antigravity", "name_ar": "أنتيجرافتي"},
+                    fake_ai,
+                    "antigravity",
+                )
+                dtxt = open(dpath, "r", encoding="utf-8").read()
+                wrapper_path = os.path.join(app_dir, "sadeem-launch.sh")
+                self.assertTrue(os.path.isfile(wrapper_path))
+                self.assertIn("APPIMAGE_EXTRACT_AND_RUN=1", open(wrapper_path, "r", encoding="utf-8").read())
+                self.assertIn(f"Exec={wrapper_path} %U", dtxt)
+            finally:
+                db2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -151,6 +151,7 @@ class DetailsPage(Adw.NavigationPage):
             actions.append(upd_btn)
 
             open_btn = Gtk.Button(label=t("btn_open"))
+            open_btn.add_css_class("sadeem-secondary-btn")
             open_btn.connect("clicked", lambda _b, a=app: self.on_launch(a))
             actions.append(open_btn)
         elif is_installed:
@@ -161,7 +162,7 @@ class DetailsPage(Adw.NavigationPage):
 
             if app.get("scope") != "system_bundled":
                 rm_btn = Gtk.Button(label=t("btn_uninstall"))
-                rm_btn.add_css_class("destructive-action")
+                rm_btn.add_css_class("sadeem-destructive-btn")
                 rm_btn.connect("clicked", lambda _b, a=app: self.on_uninstall(a))
                 actions.append(rm_btn)
         else:
@@ -190,7 +191,7 @@ class DetailsPage(Adw.NavigationPage):
         top_row.append(status_lbl)
 
         cancel_btn = Gtk.Button(label=t("btn_cancel"))
-        cancel_btn.add_css_class("pill")
+        cancel_btn.add_css_class("sadeem-secondary-btn")
         cancel_btn.set_valign(Gtk.Align.CENTER)
         cancel_btn.connect(
             "clicked",
@@ -237,11 +238,15 @@ class DetailsPage(Adw.NavigationPage):
         else:
             sb_txt = t("details_sandbox_strict")
 
+        meta_src = app.get("metadata") or {}
+        rel_src = str(app.get("release_source") or meta_src.get("release_source") or "").strip()
+        src_lbl = str(app.get("source_label") or meta_src.get("source_label") or "").strip()
+        gh_src_txt = src_lbl if (rel_src == "url_regex" and src_lbl and src_lbl.lower() != "github") else t("badge_source_github")
         src_txt = (
             t("badge_source_system")
             if backend == "system"
             else (
-                t("badge_source_github")
+                gh_src_txt
                 if backend == "github"
                 else (t("badge_source_distrobox") if backend == "distrobox" else t("badge_source_flatpak"))
             )

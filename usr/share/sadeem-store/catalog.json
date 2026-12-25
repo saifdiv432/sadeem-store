@@ -377,7 +377,7 @@
     {
       "id": "antigravity",
       "name": "Google Antigravity",
-      "name_ar": "جوجل أنتيجرافتي (Google Antigravity)",
+      "name_ar": "أنتيجرافتي (Google Antigravity)",
       "summary": "AI-first agentic development workspace with automatic updates and desktop integration",
       "summary_ar": "بيئة التطوير والوكلاء الذكية من جوجل بتثبيت بضغطة زر وتحديثات تلقائية وأيقونة رسمية",
       "description": "Google Antigravity is an AI-first agentic desktop workspace for coding, parallel subagents, browser testing, and automation. Sadeem Store fetches the latest official Linux x86_64 AppImage directly from antigravity.google, creates a full desktop launcher icon in Sadeem Menu, and keeps it updated automatically via both Antigravity's built-in auto-updater and Sadeem Store Updates.",

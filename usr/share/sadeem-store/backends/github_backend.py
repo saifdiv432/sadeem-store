@@ -48,6 +48,22 @@ KNOWN_APP_DATA_DIRS = {
 STORE_ICONS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "icons")
 
 
+def _has_fuse2() -> bool:
+    """Return True if libfuse2 is installed so Type-2 AppImages can mount natively."""
+    return any(
+        os.path.exists(p)
+        for p in (
+            "/usr/lib64/libfuse.so.2",
+            "/usr/lib/libfuse.so.2",
+            "/usr/lib/x86_64-linux-gnu/libfuse.so.2",
+        )
+    )
+
+
+def _sh_single_quote(val: str) -> str:
+    return "'" + str(val).replace("'", "'\"'\"'") + "'"
+
+
 class GitHubBackend:
     """Install, update, and cleanly remove third-party apps from GitHub Releases in user space."""
 
@@ -109,7 +125,6 @@ class GitHubBackend:
                 item["install_size"] = self._dir_size(app_dir)
                 item["scope"] = "user"
                 item["backend"] = "github"
-                item["source_label"] = "GitHub"
                 result[app_id] = item
         return result
 
@@ -332,6 +347,21 @@ class GitHubBackend:
                 )
         return updates
 
+    def _create_appimage_wrapper(self, app_install_dir: str, appimage_path: str) -> str:
+        """Create a tiny wrapper so AppImages run natively with FUSE2 or auto-fallback without it."""
+        wrapper_path = os.path.join(app_install_dir, "sadeem-launch.sh")
+        quoted = _sh_single_quote(appimage_path)
+        script = (
+            "#!/bin/sh\n"
+            "if [ ! -e /usr/lib64/libfuse.so.2 ] && [ ! -e /usr/lib/libfuse.so.2 ] "
+            "&& [ ! -e /usr/lib/x86_64-linux-gnu/libfuse.so.2 ]; then\n"
+            "    export APPIMAGE_EXTRACT_AND_RUN=1\n"
+            "fi\n"
+            f"exec {quoted} \"$@\"\n"
+        )
+        atomic_write_text(wrapper_path, script, mode=0o755)
+        return wrapper_path
+
     def _create_desktop_entry(
         self,
         app_entry: dict[str, Any],
@@ -343,6 +373,10 @@ class GitHubBackend:
             raise ValueError(f"Invalid app_id: {app_id!r}")
         os.makedirs(self.desktop_dir, exist_ok=True)
         desktop_path = os.path.join(self.desktop_dir, f"sadeem-store-{app_id}.desktop")
+
+        launch_target = exec_path
+        if exec_path.lower().endswith(".appimage"):
+            launch_target = self._create_appimage_wrapper(os.path.dirname(exec_path), exec_path)
 
         name = str(app_entry.get("name") or app_id)
         name_ar = str(app_entry.get("name_ar") or name)
@@ -357,7 +391,7 @@ class GitHubBackend:
             f"Name[ar]={name_ar}",
             f"Comment={summary}",
             f"Comment[ar]={summary_ar}",
-            f"Exec={exec_path} %U",
+            f"Exec={launch_target} %U",
             f"Icon={icon_value}",
             "Terminal=false",
             f"Categories={categories}",
@@ -368,6 +402,22 @@ class GitHubBackend:
             lines.append(f"StartupWMClass={wm_class}")
         lines.append("")
         atomic_write_text(desktop_path, "\n".join(lines), mode=0o644)
+        for cmd in (
+            (["update-desktop-database", self.desktop_dir] if shutil.which("update-desktop-database") else None),
+            (["gtk-update-icon-cache", "-f", "-t", self.icons_dir] if shutil.which("gtk-update-icon-cache") and os.path.isdir(self.icons_dir) else None),
+        ):
+            if cmd:
+                try:
+                    subprocess.run(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=8,
+                        check=False,
+                    )
+                except Exception:
+                    pass
         return desktop_path
 
     def _find_extracted_binary(self, root_dir: str, binary_name: str) -> Optional[str]:
@@ -666,11 +716,15 @@ class GitHubBackend:
         if not exec_path:
             return False
         try:
+            env = os.environ.copy()
+            if exec_path.lower().endswith(".appimage") and not _has_fuse2():
+                env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
             subprocess.Popen(
                 [exec_path],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=env,
                 start_new_session=True,
             )
             return True

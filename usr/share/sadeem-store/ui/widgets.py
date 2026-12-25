@@ -158,10 +158,44 @@ SADEEM_STORE_CSS = """
     color: #ffffff;
     font-weight: 700;
     border-radius: 9999px;
-    padding: 7px 18px;
+    min-height: 36px;
+    min-width: 96px;
+    padding: 6px 20px;
+    border: 1px solid transparent;
+    transition: background-color 140ms ease, border-color 140ms ease;
 }
 .sadeem-install-btn:hover {
     background-color: #93223e;
+}
+.sadeem-secondary-btn {
+    background-color: alpha(currentColor, 0.09);
+    color: @window_fg_color;
+    font-weight: 600;
+    border-radius: 9999px;
+    min-height: 36px;
+    min-width: 96px;
+    padding: 6px 20px;
+    border: 1px solid alpha(currentColor, 0.14);
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+.sadeem-secondary-btn:hover {
+    background-color: alpha(currentColor, 0.15);
+    border-color: alpha(currentColor, 0.22);
+}
+.sadeem-destructive-btn {
+    background-color: alpha(#e01b24, 0.14);
+    color: @error_color;
+    font-weight: 700;
+    border-radius: 9999px;
+    min-height: 36px;
+    min-width: 96px;
+    padding: 6px 20px;
+    border: 1px solid alpha(#e01b24, 0.28);
+    transition: background-color 140ms ease, border-color 140ms ease;
+}
+.sadeem-destructive-btn:hover {
+    background-color: alpha(#e01b24, 0.24);
+    border-color: alpha(#e01b24, 0.42);
 }
 .sadeem-fact-card {
     border-radius: 12px;
@@ -515,7 +549,13 @@ def build_source_badge(app: dict[str, Any]) -> Gtk.Box:
         label_txt = t("badge_source_system")
         css_cls = "sadeem-source-system"
     elif backend == "github":
-        label_txt = t("badge_source_github")
+        meta = app.get("metadata") or {}
+        rel_src = str(app.get("release_source") or meta.get("release_source") or "").strip()
+        src_lbl = str(app.get("source_label") or meta.get("source_label") or "").strip()
+        if rel_src == "url_regex" and src_lbl and src_lbl.lower() != "github":
+            label_txt = src_lbl
+        else:
+            label_txt = t("badge_source_github")
         css_cls = "sadeem-source-github"
     elif backend == "distrobox":
         label_txt = t("badge_source_distrobox")
