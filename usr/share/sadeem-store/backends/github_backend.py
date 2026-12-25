@@ -39,6 +39,10 @@ KNOWN_APP_DATA_DIRS = {
     "zed-editor": ["~/.config/zed", "~/.local/share/zed"],
     "rustdesk": ["~/.config/rustdesk"],
     "bruno": ["~/.config/bruno"],
+    "opencode": ["~/.config/opencode", "~/.local/share/opencode"],
+    "vscodium": ["~/.config/VSCodium"],
+    "appflowy": ["~/.local/share/AppFlowy"],
+    "jan": ["~/jan", "~/.config/Jan"],
 }
 
 STORE_ICONS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "icons")

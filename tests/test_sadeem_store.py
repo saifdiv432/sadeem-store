@@ -2249,7 +2249,20 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
         tp = {a["id"]: a for a in cat.get("third_party_apps", [])}
 
         # 1. Flagship curated apps present with embedded icons & valid metadata
-        for aid in ("artcraft-launcher", "antigravity", "zen-browser", "zed-editor", "rustdesk", "bruno"):
+        for aid in (
+            "artcraft-launcher",
+            "antigravity",
+            "opencode",
+            "zen-browser",
+            "zed-editor",
+            "vscodium",
+            "ventoy",
+            "balena-etcher",
+            "appflowy",
+            "jan",
+            "rustdesk",
+            "bruno",
+        ):
             self.assertIn(aid, tp, f"Missing flagship third-party app: {aid}")
             app = tp[aid]
             self.assertTrue(app.get("name_ar"))
