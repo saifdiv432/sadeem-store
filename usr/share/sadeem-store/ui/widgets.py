@@ -91,7 +91,7 @@ SADEEM_STORE_CSS = """
 }
 .sadeem-carousel-dot-active {
     min-width: 24px;
-    background-color: #7a1c33;
+    background-color: @accent_bg_color;
 }
 .sadeem-hero-badge {
     background-color: rgba(255, 255, 255, 0.18);
@@ -154,18 +154,18 @@ SADEEM_STORE_CSS = """
     color: #e5a50a;
 }
 .sadeem-install-btn {
-    background-color: #7a1c33;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     font-weight: 700;
     border-radius: 9999px;
     min-height: 36px;
     min-width: 96px;
     padding: 6px 20px;
     border: 1px solid transparent;
-    transition: background-color 140ms ease, border-color 140ms ease;
+    transition: background-color 140ms ease, border-color 140ms ease, filter 140ms ease;
 }
 .sadeem-install-btn:hover {
-    background-color: #93223e;
+    filter: brightness(1.10);
 }
 .sadeem-secondary-btn {
     background-color: alpha(currentColor, 0.09);
@@ -212,8 +212,8 @@ SADEEM_STORE_CSS = """
     font-weight: 700;
 }
 .sadeem-queue-badge {
-    background-color: #7a1c33;
-    color: #ffffff;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
     border-radius: 9999px;
     padding: 1px 6px;
     font-size: 11px;

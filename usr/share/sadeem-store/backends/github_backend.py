@@ -64,6 +64,18 @@ def _sh_single_quote(val: str) -> str:
     return "'" + str(val).replace("'", "'\"'\"'") + "'"
 
 
+def _needs_electron_no_sandbox(app_dir: str) -> bool:
+    """Return True if an extracted Electron app has a non-SUID chrome-sandbox helper."""
+    sb = os.path.join(app_dir, "chrome-sandbox")
+    if not os.path.isfile(sb):
+        return False
+    try:
+        st = os.stat(sb)
+        return not (st.st_uid == 0 and bool(st.st_mode & 0o4000))
+    except OSError:
+        return True
+
+
 class GitHubBackend:
     """Install, update, and cleanly remove third-party apps from GitHub Releases in user space."""
 
@@ -347,17 +359,54 @@ class GitHubBackend:
                 )
         return updates
 
-    def _create_appimage_wrapper(self, app_install_dir: str, appimage_path: str) -> str:
-        """Create a tiny wrapper so AppImages run natively with FUSE2 or auto-fallback without it."""
+    def _create_launch_wrapper(
+        self,
+        app_install_dir: str,
+        exec_path: str,
+        app_name: str,
+        desktop_path: str,
+    ) -> str:
+        """Create a universal launcher wrapper with CWD, FUSE2 fallback, Electron sandbox fix, and App Doctor."""
         wrapper_path = os.path.join(app_install_dir, "sadeem-launch.sh")
-        quoted = _sh_single_quote(appimage_path)
-        script = (
-            "#!/bin/sh\n"
+        q_dir = _sh_single_quote(app_install_dir)
+        q_bin = _sh_single_quote(exec_path)
+        q_name = _sh_single_quote(app_name)
+        q_desk = _sh_single_quote(desktop_path)
+        is_appimage = exec_path.lower().endswith(".appimage")
+        fuse_block = (
             "if [ ! -e /usr/lib64/libfuse.so.2 ] && [ ! -e /usr/lib/libfuse.so.2 ] "
             "&& [ ! -e /usr/lib/x86_64-linux-gnu/libfuse.so.2 ]; then\n"
             "    export APPIMAGE_EXTRACT_AND_RUN=1\n"
             "fi\n"
-            f"exec {quoted} \"$@\"\n"
+            if is_appimage
+            else ""
+        )
+        sandbox_block = (
+            "EXTRA_ARGS=\"\"\n"
+            "if [ -f \"./chrome-sandbox\" ] && [ ! -u \"./chrome-sandbox\" ]; then\n"
+            "    EXTRA_ARGS=\"--no-sandbox\"\n"
+            "fi\n"
+        )
+        script = (
+            "#!/bin/sh\n"
+            f"cd {q_dir} || true\n"
+            f"{fuse_block}"
+            f"{sandbox_block}"
+            "LOGF=$(mktemp /tmp/sadeem-app-err.XXXXXX 2>/dev/null || echo /tmp/sadeem-app-err.log)\n"
+            "T0=$(date +%s)\n"
+            "if [ -n \"$EXTRA_ARGS\" ]; then\n"
+            f"    {q_bin} \"$EXTRA_ARGS\" \"$@\" 2>\"$LOGF\"\n"
+            "else\n"
+            f"    {q_bin} \"$@\" 2>\"$LOGF\"\n"
+            "fi\n"
+            "RC=$?\n"
+            "T1=$(date +%s)\n"
+            "if [ \"$RC\" -ne 0 ] && [ $((T1 - T0)) -le 5 ] && [ -x /usr/bin/sadeem-app-doctor ]; then\n"
+            f"    /usr/bin/sadeem-app-doctor --app-name {q_name} --exec-path {q_bin} --desktop-file {q_desk} --exit-code \"$RC\" --log-file \"$LOGF\" &\n"
+            "else\n"
+            "    rm -f \"$LOGF\" 2>/dev/null || true\n"
+            "fi\n"
+            "exit $RC\n"
         )
         atomic_write_text(wrapper_path, script, mode=0o755)
         return wrapper_path
@@ -374,15 +423,14 @@ class GitHubBackend:
         os.makedirs(self.desktop_dir, exist_ok=True)
         desktop_path = os.path.join(self.desktop_dir, f"sadeem-store-{app_id}.desktop")
 
-        launch_target = exec_path
-        if exec_path.lower().endswith(".appimage"):
-            launch_target = self._create_appimage_wrapper(os.path.dirname(exec_path), exec_path)
-
+        app_dir = os.path.dirname(os.path.abspath(exec_path))
         name = str(app_entry.get("name") or app_id)
         name_ar = str(app_entry.get("name_ar") or name)
         summary = str(app_entry.get("summary") or name)
         summary_ar = str(app_entry.get("summary_ar") or summary)
         categories = str(app_entry.get("desktop_categories") or "Utility;")
+
+        launch_target = self._create_launch_wrapper(app_dir, exec_path, name, desktop_path)
 
         lines = [
             "[Desktop Entry]",
@@ -391,7 +439,8 @@ class GitHubBackend:
             f"Name[ar]={name_ar}",
             f"Comment={summary}",
             f"Comment[ar]={summary_ar}",
-            f"Exec={launch_target} %U",
+            f"Path={app_dir}",
+            f'Exec="{launch_target}" %U',
             f"Icon={icon_value}",
             "Terminal=false",
             f"Categories={categories}",
@@ -709,18 +758,29 @@ class GitHubBackend:
         app_id = str(app_entry.get("id", ""))
         installed = self.list_installed().get(app_id)
         exec_path = None
+        desktop_file = ""
         if installed and os.path.isfile(installed.get("exec_path", "")):
             exec_path = installed["exec_path"]
+            desktop_file = str(installed.get("desktop_file") or "")
         elif app_entry.get("system_binary") and os.path.isfile(str(app_entry["system_binary"])):
             exec_path = str(app_entry["system_binary"])
         if not exec_path:
             return False
+        app_dir = os.path.dirname(os.path.abspath(exec_path))
+        wrapper = os.path.join(app_dir, "sadeem-launch.sh")
         try:
             env = os.environ.copy()
-            if exec_path.lower().endswith(".appimage") and not _has_fuse2():
-                env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+            if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK):
+                cmd = [wrapper]
+            else:
+                if exec_path.lower().endswith(".appimage") and not _has_fuse2():
+                    env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+                cmd = [exec_path]
+                if _needs_electron_no_sandbox(app_dir):
+                    cmd.append("--no-sandbox")
             subprocess.Popen(
-                [exec_path],
+                cmd,
+                cwd=app_dir if os.path.isdir(app_dir) else None,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

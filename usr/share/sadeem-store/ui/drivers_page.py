@@ -164,7 +164,7 @@ class DriversPage(Gtk.ScrolledWindow):
                 nv_row = Adw.ActionRow(title=t("drivers_nvidia_active"), subtitle=gpu_label)
                 nv_row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["emblem-ok-symbolic"])))
                 rm_btn = Gtk.Button(label=t("drivers_uninstall_nvidia"))
-                rm_btn.add_css_class("destructive-action")
+                rm_btn.add_css_class("sadeem-destructive-btn")
                 rm_btn.set_valign(Gtk.Align.CENTER)
                 rm_btn.connect(
                     "clicked",
@@ -222,7 +222,7 @@ class DriversPage(Gtk.ScrolledWindow):
         if fw_updates:
             fw_grp = Adw.PreferencesGroup(title=t("drivers_fw_group"))
             fw_btn = Gtk.Button(label=t("drivers_fw_install"))
-            fw_btn.add_css_class("suggested-action")
+            fw_btn.add_css_class("sadeem-install-btn")
             fw_btn.connect("clicked", lambda _b: self._install_firmware())
             fw_grp.set_header_suffix(fw_btn)
             for fw in fw_updates:

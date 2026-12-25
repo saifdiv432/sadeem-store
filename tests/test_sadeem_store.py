@@ -2507,7 +2507,18 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
                 wrapper_path = os.path.join(app_dir, "sadeem-launch.sh")
                 self.assertTrue(os.path.isfile(wrapper_path))
                 self.assertIn("APPIMAGE_EXTRACT_AND_RUN=1", open(wrapper_path, "r", encoding="utf-8").read())
-                self.assertIn(f"Exec={wrapper_path} %U", dtxt)
+                self.assertIn("sadeem-app-doctor", open(wrapper_path, "r", encoding="utf-8").read())
+                self.assertIn("chrome-sandbox", open(wrapper_path, "r", encoding="utf-8").read())
+                self.assertIn(f'Exec="{wrapper_path}" %U', dtxt)
+                self.assertIn(f"Path={app_dir}", dtxt)
+                self.assertIn("@accent_bg_color", SADEEM_STORE_CSS)
+                with open(os.path.join(SHARE_DIR, "ui", "drivers_page.py"), "r", encoding="utf-8") as df:
+                    self.assertIn("sadeem-destructive-btn", df.read())
+                with open(os.path.join(SHARE_DIR, "ui", "updates_page.py"), "r", encoding="utf-8") as uf:
+                    usrc = uf.read()
+                    self.assertIn("sadeem-install-btn", usrc)
+                    self.assertIn("sadeem-destructive-btn", usrc)
+                    self.assertIn("sadeem-secondary-btn", usrc)
             finally:
                 db2.close()
 
