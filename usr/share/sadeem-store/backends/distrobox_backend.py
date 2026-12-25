@@ -36,7 +36,60 @@ DAVINCI_DEPS = [
     "alsa-lib",
     "vulkan-loader",
     "pciutils",
+    "apr",
+    "apr-util",
+    "mesa-dri-drivers",
+    "zlib-ng-compat",
 ]
+
+DAVINCI_AMD_OPENCL_DEPS = [
+    "rocm-opencl",
+]
+
+DAVINCI_CONFLICTING_LIBS = [
+    "libglib-2.0.so*",
+    "libgio-2.0.so*",
+    "libgmodule-2.0.so*",
+    "libgobject-2.0.so*",
+    "libpango-1.0.so*",
+    "libpangocairo-1.0.so*",
+    "libpangoft2-1.0.so*",
+]
+
+
+def find_downloaded_davinci_zip() -> Optional[str]:
+    """Scan user Downloads folders for an official Blackmagic DaVinci Resolve Linux .zip archive."""
+    search_dirs: list[str] = []
+    try:
+        from gi.repository import GLib  # type: ignore
+
+        dl = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD)
+        if dl:
+            search_dirs.append(dl)
+    except Exception:
+        pass
+    for fallback in ("~/Downloads", "~/التنزيلات"):
+        p = os.path.expanduser(fallback)
+        if p not in search_dirs:
+            search_dirs.append(p)
+
+    candidates: list[tuple[float, str]] = []
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            for fn in os.listdir(d):
+                low = fn.lower()
+                if low.endswith(".zip") and "davinci" in low and "resolve" in low and "linux" in low:
+                    fp = os.path.join(d, fn)
+                    if os.path.isfile(fp) and os.path.getsize(fp) > 10 * 1024 * 1024:
+                        candidates.append((os.path.getmtime(fp), fp))
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
 
 KNOWN_CONTAINER_DATA_DIRS = {
     "davinci-resolve": ["~/.local/share/DaVinciResolve"],
@@ -237,14 +290,25 @@ class DistroboxBackend:
         task_ctx.set_progress(0.25)
 
         task_ctx.log("Installing GPU & compatibility runtime dependencies inside container...")
+        deps = list(DAVINCI_DEPS)
         rc_deps, out_deps = self._run_in_container(
             cname,
-            ["sudo", "dnf", "install", "-y", *DAVINCI_DEPS],
+            ["sudo", "dnf", "install", "-y", "--skip-unavailable", *deps],
             task_ctx,
         )
         if rc_deps != 0:
             raise RuntimeError(
                 f"Failed installing DaVinci dependencies ({rc_deps}): {out_deps.splitlines()[-1] if out_deps else ''}"
+            )
+        # Best-effort AMD OpenCL/ROCm support when an AMD GPU is present without NVIDIA
+        if not os.path.exists("/sys/module/nvidia") and (
+            os.path.exists("/sys/class/kfd") or os.path.exists("/sys/module/amdgpu")
+        ):
+            task_ctx.log("AMD GPU detected — installing ROCm OpenCL runtime inside davincibox...")
+            self._run_in_container(
+                cname,
+                ["sudo", "dnf", "install", "-y", "--skip-unavailable", *DAVINCI_AMD_OPENCL_DEPS],
+                task_ctx,
             )
         task_ctx.set_progress(0.50)
 
@@ -278,13 +342,31 @@ class DistroboxBackend:
                     f"DaVinci Resolve installer failed ({rc_inst}): {out_inst.splitlines()[-1] if out_inst else ''}"
                 )
 
-        task_ctx.set_progress(0.88)
-        task_ctx.log("Exporting DaVinci Resolve desktop launcher...")
+        task_ctx.set_progress(0.84)
+        task_ctx.log("Applying Fedora 45 GLib/Pango compatibility fix for /opt/resolve/libs...")
+        lib_patterns = " ".join(DAVINCI_CONFLICTING_LIBS)
+        fix_cmd = (
+            "if [ -d /opt/resolve/libs ]; then "
+            "mkdir -p /opt/resolve/libs/disabled-libraries; "
+            f"for p in {lib_patterns}; do "
+            "mv -f /opt/resolve/libs/$p /opt/resolve/libs/disabled-libraries/ 2>/dev/null || true; "
+            "done; fi"
+        )
+        self._run_in_container(cname, ["sudo", "sh", "-c", fix_cmd], task_ctx)
+
+        task_ctx.set_progress(0.90)
+        task_ctx.log("Exporting DaVinci Resolve desktop launcher (clean name without container suffix)...")
         rc_exp, out_exp = self._run_in_container(
             cname,
-            ["distrobox-export", "--app", export_app],
+            ["distrobox-export", "--app", "/usr/share/applications/com.blackmagicdesign.resolve.desktop", "--export-label", "none"],
             task_ctx,
         )
+        if rc_exp != 0:
+            rc_exp, out_exp = self._run_in_container(
+                cname,
+                ["distrobox-export", "--app", export_app, "--export-label", "none"],
+                task_ctx,
+            )
         if rc_exp != 0:
             task_ctx.log(f"Warning: distrobox-export returned {rc_exp}: {out_exp}")
 
@@ -370,7 +452,11 @@ class DistroboxBackend:
                     f"Container package install failed ({rc}): {out.splitlines()[-1] if out else ''}"
                 )
 
-        rc_exp, _ = self._run_in_container(cname, ["distrobox-export", "--app", export_app], task_ctx)
+        rc_exp, _ = self._run_in_container(
+            cname,
+            ["distrobox-export", "--app", export_app, "--export-label", "none"],
+            task_ctx,
+        )
         if rc_exp != 0:
             task_ctx.log(f"Warning: distrobox-export for {export_app} returned {rc_exp}")
 

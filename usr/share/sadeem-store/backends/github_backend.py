@@ -33,7 +33,15 @@ DEFAULT_ICONS_DIR = os.path.expanduser("~/.local/share/icons/hicolor")
 KNOWN_APP_DATA_DIRS = {
     "misterDM": ["~/.config/misterdownloadmanager", "~/.local/share/misterdownloadmanager"],
     "zapfast": ["~/.config/zapfast", "~/.local/share/zapfast"],
+    "artcraft-launcher": ["~/.config/artcraft-launcher", "~/.local/share/artcraft-launcher"],
+    "antigravity": ["~/.config/Antigravity", "~/.local/share/Antigravity"],
+    "zen-browser": ["~/.zen", "~/.cache/zen"],
+    "zed-editor": ["~/.config/zed", "~/.local/share/zed"],
+    "rustdesk": ["~/.config/rustdesk"],
+    "bruno": ["~/.config/bruno"],
 }
+
+STORE_ICONS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "icons")
 
 
 class GitHubBackend:
@@ -150,12 +158,68 @@ class GitHubBackend:
                 return cached_payload
             raise
 
+    def _fetch_text_cached(self, url: str, cache_key: str, timeout: float = 12.0) -> str:
+        headers = {"User-Agent": USER_AGENT}
+        etag, cached_payload, _ = self.db.get_etag(cache_key)
+        if etag:
+            headers["If-None-Match"] = etag
+
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
+                new_etag = resp.headers.get("ETag", "")
+                self.db.set_etag(cache_key, new_etag, {"text": raw})
+                return raw
+        except urllib.error.HTTPError as exc:
+            if cached_payload and isinstance(cached_payload, dict) and cached_payload.get("text"):
+                return str(cached_payload["text"])
+            if exc.code == 304:
+                return ""
+            raise
+        except Exception:
+            if cached_payload and isinstance(cached_payload, dict) and cached_payload.get("text"):
+                return str(cached_payload["text"])
+            raise
+
     def resolve_latest_release(self, app_entry: dict[str, Any]) -> dict[str, Any]:
-        """Resolve latest GitHub release asset URL, version, size, and SHA-256 (with ETag + fallback)."""
-        repo = str(app_entry.get("repo") or "").strip()
-        pattern = str(app_entry.get("asset_regex") or r"(AppImage|tar\.gz|zip)$")
+        """Resolve latest release asset URL, version, size, and SHA-256 (GitHub Releases or official url_regex)."""
         fallback_url = str(app_entry.get("fallback_url") or "")
         fallback_ver = str(app_entry.get("version") or "latest")
+
+        if str(app_entry.get("release_source") or "").strip() == "url_regex":
+            page_url = str(app_entry.get("release_page_url") or "").strip()
+            dl_regex = str(app_entry.get("download_url_regex") or "").strip()
+            if page_url and dl_regex:
+                try:
+                    page_text = self._fetch_text_cached(page_url, cache_key=f"urlre:{page_url}")
+                    m = re.search(dl_regex, page_text)
+                    if m:
+                        dl_url = m.group(0).strip()
+                        ver = (m.group(1).strip() if m.lastindex and m.lastindex >= 1 else fallback_ver)
+                        return {
+                            "version": ver or fallback_ver,
+                            "url": dl_url,
+                            "asset_name": os.path.basename(dl_url.split("?", 1)[0]) or f"{app_entry.get('id', 'app')}.AppImage",
+                            "size": 0,
+                            "sha256": str(app_entry.get("expected_sha256") or ""),
+                            "notes": "",
+                            "published_at": "",
+                        }
+                except Exception:
+                    pass
+            return {
+                "version": fallback_ver,
+                "url": fallback_url,
+                "asset_name": os.path.basename(fallback_url.split("?", 1)[0]) if fallback_url else "",
+                "size": 0,
+                "sha256": str(app_entry.get("expected_sha256") or ""),
+                "notes": "",
+                "published_at": "",
+            }
+
+        repo = str(app_entry.get("repo") or "").strip()
+        pattern = str(app_entry.get("asset_regex") or r"(AppImage|tar\.gz|zip)$")
 
         if repo:
             for endpoint in (
@@ -294,8 +358,11 @@ class GitHubBackend:
             "Terminal=false",
             f"Categories={categories}",
             "StartupNotify=true",
-            "",
         ]
+        wm_class = str(app_entry.get("startup_wm_class") or "").strip()
+        if wm_class:
+            lines.append(f"StartupWMClass={wm_class}")
+        lines.append("")
         atomic_write_text(desktop_path, "\n".join(lines), mode=0o644)
         return desktop_path
 
@@ -308,7 +375,9 @@ class GitHubBackend:
         return candidates[0] if candidates else None
 
     def _install_extracted_icon(self, root_dir: str, app_entry: dict[str, Any]) -> tuple[str, str]:
-        """Search extracted directory for an SVG or PNG icon and copy atomically to user icons."""
+        """Install icon from extracted archive, embedded store icons, or remote icon_url (converting webp->png)."""
+        from utils import atomic_write_bytes
+
         app_id = str(app_entry["id"])
         icon_hint = str(app_entry.get("icon") or app_id)
         for ext, subdir in ((".svg", "scalable/apps"), (".png", "128x128/apps")):
@@ -321,9 +390,59 @@ class GitHubBackend:
                         os.makedirs(dest_dir, exist_ok=True)
                         dest = os.path.join(dest_dir, f"sadeem-store-{app_id}{ext}")
                         with open(src, "rb") as rf:
-                            from utils import atomic_write_bytes
                             atomic_write_bytes(dest, rf.read(), mode=0o644)
                         return dest, dest
+
+        # Fallback 1: embedded store icon bundled with sadeem-store
+        emb = str(app_entry.get("embedded_icon") or "").strip()
+        if emb:
+            emb_path = os.path.join(STORE_ICONS_DIR, os.path.basename(emb))
+            if os.path.isfile(emb_path) and os.path.getsize(emb_path) > 0:
+                ext = ".svg" if emb_path.lower().endswith(".svg") else ".png"
+                subdir = "scalable/apps" if ext == ".svg" else "128x128/apps"
+                dest_dir = os.path.join(self.icons_dir, subdir)
+                os.makedirs(dest_dir, exist_ok=True)
+                dest = os.path.join(dest_dir, f"sadeem-store-{app_id}{ext}")
+                with open(emb_path, "rb") as rf:
+                    atomic_write_bytes(dest, rf.read(), mode=0o644)
+                return dest, dest
+
+        # Fallback 2: download remote icon_url (handles PNG/SVG/WebP cleanly for AppImages)
+        icon_url = str(app_entry.get("icon_url") or "").strip()
+        if icon_url.startswith(("https://", "http://")):
+            try:
+                req = urllib.request.Request(icon_url, headers={"User-Agent": USER_AGENT})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    raw = resp.read(2 * 1024 * 1024)
+                if raw and not raw[:64].lstrip().lower().startswith((b"<!doctype", b"<html")):
+                    low_url = icon_url.lower().split("?", 1)[0]
+                    if low_url.endswith(".svg") or b"<svg" in raw[:512].lower():
+                        dest_dir = os.path.join(self.icons_dir, "scalable/apps")
+                        os.makedirs(dest_dir, exist_ok=True)
+                        dest = os.path.join(dest_dir, f"sadeem-store-{app_id}.svg")
+                        atomic_write_bytes(dest, raw, mode=0o644)
+                        return dest, dest
+                    # Convert WebP/ICO/JPG to PNG if Pillow is available so GNOME Shell renders it crisply
+                    if not low_url.endswith(".png"):
+                        try:
+                            import io
+                            from PIL import Image
+
+                            im = Image.open(io.BytesIO(raw)).convert("RGBA")
+                            im.thumbnail((256, 256))
+                            buf = io.BytesIO()
+                            im.save(buf, format="PNG")
+                            raw = buf.getvalue()
+                        except Exception:
+                            pass
+                    dest_dir = os.path.join(self.icons_dir, "128x128/apps")
+                    os.makedirs(dest_dir, exist_ok=True)
+                    dest = os.path.join(dest_dir, f"sadeem-store-{app_id}.png")
+                    atomic_write_bytes(dest, raw, mode=0o644)
+                    return dest, dest
+            except Exception:
+                pass
+
         return icon_hint, ""
 
     def install_or_update(
@@ -393,6 +512,13 @@ class GitHubBackend:
             elif low_name.endswith(".zip"):
                 task_ctx.log("Extracting zip archive safely...")
                 safe_extract_zip(dl_path, stage_dir)
+            elif low_name.endswith(".appimage"):
+                bin_base = str(app_entry.get("binary_name") or app_id)
+                if not bin_base.lower().endswith(".appimage"):
+                    bin_base = f"{bin_base}.AppImage"
+                target_bin = os.path.join(stage_dir, bin_base)
+                shutil.copy2(dl_path, target_bin)
+                os.chmod(target_bin, 0o755)
             else:
                 target_bin = os.path.join(stage_dir, str(app_entry.get("binary_name") or app_id))
                 shutil.copy2(dl_path, target_bin)
@@ -428,6 +554,34 @@ class GitHubBackend:
 
             icon_value, icon_file = self._install_extracted_icon(app_install_dir, app_entry)
             desktop_path = self._create_desktop_entry(app_entry, installed_exec, icon_value)
+
+            # Optional post-install user dirs & Flatpak OCI remote (e.g., ArtCraft Launcher on atomic OS)
+            for udir in app_entry.get("ensure_user_dirs") or []:
+                try:
+                    os.makedirs(os.path.expanduser(str(udir)), exist_ok=True)
+                except OSError:
+                    pass
+            fp_remote = app_entry.get("post_install_flatpak_remote")
+            if isinstance(fp_remote, dict) and fp_remote.get("name") and fp_remote.get("url") and shutil.which("flatpak"):
+                try:
+                    task_ctx.log(f"Configuring user Flatpak remote '{fp_remote['name']}'...")
+                    subprocess.run(
+                        [
+                            "flatpak",
+                            "remote-add",
+                            "--user",
+                            "--if-not-exists",
+                            str(fp_remote["name"]),
+                            str(fp_remote["url"]),
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=25,
+                        check=False,
+                    )
+                except Exception:
+                    pass
 
             state = self._load_state()
             state[app_id] = {

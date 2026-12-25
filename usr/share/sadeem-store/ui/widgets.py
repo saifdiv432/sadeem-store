@@ -249,6 +249,8 @@ def get_cached_image_path(url: str, *, cache_dir: str = ICON_CACHE_DIR) -> str:
         ext = ".webp"
     elif path_part.endswith(".jpg") or path_part.endswith(".jpeg"):
         ext = ".jpg"
+    elif path_part.endswith(".webp"):
+        ext = ".webp"
     else:
         ext = ".img"
     return os.path.join(cache_dir, f"{digest}{ext}")

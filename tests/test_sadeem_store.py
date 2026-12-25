@@ -2238,6 +2238,126 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
         self.assertTrue(res["reboot_required"])
         self.assertFalse(any("akmods" in cmd for cmd in ran), f"Unexpected pre-reboot akmods call: {ran}")
 
+    def test_v118_artcraft_antigravity_gnutux_and_davinci_upgrades(self):
+        import http.server
+        import re
+        import socketserver
+        import threading
+        from backends.distrobox_backend import find_downloaded_davinci_zip
+
+        cat = load_catalog()
+        tp = {a["id"]: a for a in cat.get("third_party_apps", [])}
+
+        # 1. Flagship curated apps present with embedded icons & valid metadata
+        for aid in ("artcraft-launcher", "antigravity", "zen-browser", "zed-editor", "rustdesk", "bruno"):
+            self.assertIn(aid, tp, f"Missing flagship third-party app: {aid}")
+            app = tp[aid]
+            self.assertTrue(app.get("name_ar"))
+            self.assertTrue(app.get("summary_ar"))
+            emb = app.get("embedded_icon")
+            self.assertTrue(emb)
+            icon_fp = os.path.join(REPO_ROOT, "usr/share/sadeem-store/icons", emb)
+            self.assertTrue(os.path.isfile(icon_fp) and os.path.getsize(icon_fp) > 100, f"Missing icon {icon_fp}")
+
+        # ArtCraft Launcher configures ~/Applications and artcraft-oci Flatpak remote
+        ac = tp["artcraft-launcher"]
+        self.assertEqual(ac["repo"], "storytold/craft-launcher")
+        self.assertEqual(ac["post_install_flatpak_remote"]["name"], "artcraft-oci")
+        self.assertIn("~/Applications", ac.get("ensure_user_dirs", []))
+
+        # 2. All 18 safe SalehGNUTUX Linux GUI apps present and never match arm64/aarch64/armv7l
+        gnutux_apps = [a for a in cat["third_party_apps"] if a.get("developer") == "Saleh GNUTUX"]
+        self.assertEqual(len(gnutux_apps), 18)
+        for ga in gnutux_apps:
+            rx = ga["asset_regex"]
+            self.assertFalse(re.search(rx, f"{ga['id']}-1.0-arm64.AppImage", re.I), f"Regex matched arm64 for {ga['id']}")
+            self.assertFalse(re.search(rx, f"{ga['id']}-1.0-aarch64.AppImage", re.I), f"Regex matched aarch64 for {ga['id']}")
+            self.assertFalse(re.search(rx, f"{ga['id']}-1.0-armv7l.AppImage", re.I), f"Regex matched armv7l for {ga['id']}")
+            self.assertTrue(ga["fallback_url"].endswith(".AppImage"))
+
+        # 3. Google Antigravity url_regex resolver + AppImage install + embedded icon + update detection
+        with tempfile.TemporaryDirectory() as tmp:
+            serve_dir = os.path.join(tmp, "serve")
+            os.makedirs(serve_dir)
+            fake_ai = os.path.join(serve_dir, "Antigravity.AppImage")
+            with open(fake_ai, "wb") as f:
+                f.write(b"#!/bin/sh\necho antigravity-ok\n")
+
+            class _Handler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, directory=serve_dir, **kwargs)
+                def log_message(self, *_args):
+                    pass
+
+            httpd = socketserver.TCPServer(("127.0.0.1", 0), _Handler)
+            port = httpd.server_address[1]
+            with open(os.path.join(serve_dir, "getting-started.md"), "w", encoding="utf-8") as f:
+                f.write(f"[Download](http://127.0.0.1:{port}/Antigravity.AppImage#v2.44.0)")
+
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+            db = StoreDB(os.path.join(tmp, "store.db"))
+            try:
+                gh = GitHubBackend(
+                    db,
+                    base_dir=os.path.join(tmp, "store"),
+                    desktop_dir=os.path.join(tmp, "apps"),
+                    icons_dir=os.path.join(tmp, "icons"),
+                )
+                ag_test = dict(tp["antigravity"])
+                ag_test["release_page_url"] = f"http://127.0.0.1:{port}/getting-started.md"
+                ag_test["download_url_regex"] = rf"http://127\.0\.0\.1:{port}/Antigravity\.AppImage#v([0-9]+\.[0-9]+\.[0-9]+)"
+
+                rel = gh.resolve_latest_release(ag_test)
+                self.assertEqual(rel["version"], "2.44.0")
+                self.assertIn("Antigravity.AppImage", rel["url"])
+
+                ctx = _DummyTaskContext()
+                res = gh.install_or_update(ag_test, ctx)
+                self.assertTrue(res["ok"])
+                inst = gh.list_installed()["antigravity"]
+                self.assertTrue(inst["exec_path"].endswith("Antigravity.AppImage"))
+                self.assertTrue(os.path.isfile(inst["icon_file"]))
+                with open(inst["desktop_file"], "r", encoding="utf-8") as df:
+                    dtxt = df.read()
+                self.assertIn("StartupWMClass=Antigravity", dtxt)
+                self.assertIn(inst["icon_file"], dtxt)
+
+                # Simulate newer version published -> check_updates detects it
+                with open(os.path.join(serve_dir, "getting-started.md"), "w", encoding="utf-8") as f:
+                    f.write(f"[Download](http://127.0.0.1:{port}/Antigravity.AppImage#v2.45.0)")
+                db.set_etag(f"urlre:{ag_test['release_page_url']}", "", None)
+                upds = gh.check_updates([ag_test])
+                self.assertEqual(len(upds), 1)
+                self.assertEqual(upds[0]["version"], "2.45.0")
+            finally:
+                db.close()
+                httpd.shutdown()
+                httpd.server_close()
+
+        # 4. DaVinci Resolve Fedora 45 GLib/Pango fix + clean --export-label none + auto-detect zip
+        dav = next(a for a in cat["distrobox_apps"] if a["id"] == "davinci-resolve")
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "store.db"))
+            cmds: list[list[str]] = []
+            dbox = DistroboxBackend(
+                db,
+                base_dir=os.path.join(tmp, "store"),
+                cmd_runner=lambda argv, _t: subprocess.CompletedProcess(argv, 1, stdout="", stderr=""),
+                streaming_runner=lambda argv, **_kw: (cmds.append(list(argv)) or (0, "ok")),
+            )
+            zpath = os.path.join(tmp, "DaVinci_Resolve_20_Linux.zip")
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("DaVinci_Resolve_20_Linux.run", "#!/bin/sh\necho ok\n")
+            ctx = _DummyTaskContext()
+            self.assertTrue(dbox.install_davinci_resolve(dav, zpath, ctx)["ok"])
+            self.assertTrue(any("disabled-libraries" in " ".join(c) for c in cmds))
+            self.assertTrue(any("--export-label" in c and "none" in c for c in cmds))
+            db.close()
+
+        # Verify auto-detect zip helper works without crashing
+        _ = find_downloaded_davinci_zip()
+
 
 if __name__ == "__main__":
     unittest.main()

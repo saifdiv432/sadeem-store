@@ -20,7 +20,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-from backends.distrobox_backend import DistroboxBackend
+from backends.distrobox_backend import DistroboxBackend, find_downloaded_davinci_zip
 from backends.drivers_backend import DriversBackend
 from backends.flatpak_backend import FLATHUB_ICON_BASE, FlatpakBackend, resolve_local_appstream_icon
 from backends.github_backend import GitHubBackend
@@ -970,6 +970,15 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
         grp = Adw.PreferencesGroup()
 
+        detected_row = Adw.ActionRow(title=t("davinci_detected_title"))
+        detected_row.set_use_markup(False)
+        install_now_btn = Gtk.Button(label=t("davinci_install_now"))
+        install_now_btn.add_css_class("sadeem-install-btn")
+        install_now_btn.set_valign(Gtk.Align.CENTER)
+        detected_row.add_suffix(install_now_btn)
+        detected_state: dict[str, Optional[str]] = {"path": None}
+        grp.add(detected_row)
+
         step1_row = Adw.ActionRow(
             title=t("davinci_step1_title"),
             subtitle=t("davinci_step1_desc"),
@@ -987,11 +996,28 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             subtitle=t("davinci_step2_desc"),
         )
         step2_row.set_use_markup(False)
+        step2_actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        step2_actions.set_valign(Gtk.Align.CENTER)
+        rescan_btn = Gtk.Button(label=t("davinci_rescan"))
+        rescan_btn.add_css_class("pill")
         choose_btn = Gtk.Button(label=t("davinci_choose_zip"))
         choose_btn.add_css_class("sadeem-install-btn")
-        choose_btn.set_valign(Gtk.Align.CENTER)
-        step2_row.add_suffix(choose_btn)
+        step2_actions.append(rescan_btn)
+        step2_actions.append(choose_btn)
+        step2_row.add_suffix(step2_actions)
         grp.add(step2_row)
+
+        def _refresh_detected(*_args: Any) -> None:
+            found = find_downloaded_davinci_zip()
+            detected_state["path"] = found
+            if found:
+                detected_row.set_subtitle(os.path.basename(found))
+                detected_row.set_visible(True)
+            else:
+                detected_row.set_visible(False)
+
+        _refresh_detected()
+        rescan_btn.connect("clicked", _refresh_detected)
 
         box.append(grp)
 
@@ -1054,6 +1080,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             file_dlg.open(self, None, _cb)
 
         choose_btn.connect("clicked", _choose_clicked)
+        install_now_btn.connect(
+            "clicked",
+            lambda _b: _on_zip_picked(detected_state["path"]) if detected_state["path"] else None,
+        )
 
         if hasattr(Adw, "Dialog"):
             dlg.present(self)
