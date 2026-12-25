@@ -2371,6 +2371,106 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
         # Verify auto-detect zip helper works without crashing
         _ = find_downloaded_davinci_zip()
 
+    def test_v120_db_preserves_external_metadata_and_external_page(self):
+        from app import seed_catalog_into_db
+        from ui.external_apps_page import ExternalAppsPage
+
+        cat = load_catalog()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "store.db"))
+            try:
+                seed_catalog_into_db(db, cat)
+                ag = db.get_app("antigravity")
+                self.assertIsNotNone(ag)
+                self.assertEqual(ag.get("release_source"), "url_regex")
+                self.assertTrue(str(ag.get("release_page_url") or "").startswith("https://antigravity.google/"))
+                self.assertTrue(bool(ag.get("download_url_regex")))
+                self.assertTrue(str(ag.get("fallback_url") or "").endswith("Antigravity.AppImage"))
+                self.assertEqual(ag.get("binary_name"), "Antigravity.AppImage")
+                self.assertEqual(ag.get("embedded_icon"), "antigravity.svg")
+                self.assertEqual(ag.get("startup_wm_class"), "Antigravity")
+
+                ac = db.get_app("artcraft-launcher")
+                self.assertIsNotNone(ac)
+                self.assertEqual(ac.get("asset_regex"), "artcraft-launcher-.*-linux-x86_64\\.AppImage$")
+                self.assertEqual((ac.get("post_install_flatpak_remote") or {}).get("name"), "artcraft-oci")
+                self.assertIn("~/Applications", ac.get("ensure_user_dirs") or [])
+
+                # Partial upsert (as done during details enrichment) must NOT wipe release metadata
+                db.upsert_apps([{"id": "antigravity", "backend": "github", "name": "Google Antigravity", "version": "2.99.0"}])
+                ag_after = db.get_app("antigravity")
+                self.assertEqual(ag_after.get("release_source"), "url_regex")
+                self.assertTrue(bool(ag_after.get("download_url_regex")))
+                self.assertEqual(ag_after.get("version"), "2.99.0")
+
+                # External apps list contains both github & distrobox entries
+                gh_apps = db.list_apps(backend="github", limit=120)
+                dbox_apps = db.list_apps(backend="distrobox", limit=60)
+                self.assertGreaterEqual(len(gh_apps), 30)
+                self.assertGreaterEqual(len(dbox_apps), 3)
+            finally:
+                db.close()
+
+        # Verify ExternalAppsPage class & DetailsPage inline progress/error UI when display available
+        import gi
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Adw", "1")
+        from gi.repository import Gdk, Gtk
+
+        if Gtk.init_check() and Gdk.Display.get_default() is not None:
+            from ui.details_page import DetailsPage
+
+            ep = ExternalAppsPage(on_open_app=lambda _a: None)
+            sample = list(cat["third_party_apps"]) + list(cat["distrobox_apps"])
+            ep.populate(sample, installed_ids={"opencode"}, update_ids=set())
+            self.assertEqual(len(ep._filter_apps()), len(sample))
+            ep.set_filter("gnutux")
+            self.assertEqual(len(ep._filter_apps()), 18)
+            ep.set_filter("distrobox")
+            self.assertEqual(len(ep._filter_apps()), len(cat["distrobox_apps"]))
+            ep.set_filter("picks")
+            self.assertEqual(len(ep._filter_apps()), len(cat["third_party_apps"]) - 18)
+
+            dp = DetailsPage(
+                on_install=lambda _a: None,
+                on_update=lambda _a: None,
+                on_uninstall=lambda _a: None,
+                on_launch=lambda _a: None,
+                on_cancel_task=lambda _tid: None,
+            )
+            ag_cat = next(a for a in cat["third_party_apps"] if a["id"] == "antigravity")
+            dp.show_app(ag_cat, is_installed=False, has_update=False, is_busy=True)
+            t_run = QueueTask(
+                task_id="install:antigravity:1",
+                app_id="antigravity",
+                title="Install: Google Antigravity",
+                action="install",
+                backend="github",
+                status="running",
+                progress=0.42,
+                downloaded_bytes=42_000_000,
+                total_bytes=100_000_000,
+                speed_mbps=12.5,
+                message="Downloading Antigravity.AppImage...",
+            )
+            dp.sync_task_progress(t_run)
+            self.assertTrue(dp._task_box.get_visible())
+            self.assertTrue(dp._task_progress_bar.get_visible())
+            self.assertIn("42%", dp._task_progress_bar.get_text())
+            t_fail = QueueTask(
+                task_id="install:antigravity:1",
+                app_id="antigravity",
+                title="Install: Google Antigravity",
+                action="install",
+                backend="github",
+                status="failed",
+                error="Network timeout",
+            )
+            dp.sync_task_progress(t_fail)
+            self.assertTrue(dp._task_box.get_visible())
+            self.assertFalse(dp._task_progress_bar.get_visible())
+            self.assertIn("Network timeout", dp._task_status_lbl.get_text())
+
 
 if __name__ == "__main__":
     unittest.main()

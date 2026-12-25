@@ -26,12 +26,13 @@ from backends.flatpak_backend import FLATHUB_ICON_BASE, FlatpakBackend, resolve_
 from backends.github_backend import GitHubBackend
 from backends.queue_manager import QueueManager, QueueTask
 from backends.system_backend import SystemBackend
-from db import StoreDB
+from db import EXTRA_METADATA_KEYS, StoreDB
 from i18n import is_rtl, localize_field, t
 from ui.categories_page import CategoriesPage
 from ui.details_page import DetailsPage
 from ui.drivers_page import DriversPage
 from ui.explore_page import ExplorePage
+from ui.external_apps_page import ExternalAppsPage
 from ui.installed_page import InstalledPage
 from ui.queue_drawer import QueuePopover
 from ui.sadeem_apps_page import SadeemAppsPage
@@ -68,15 +69,7 @@ def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str,
                     continue
                 item = dict(entry)
                 meta = dict(item.get("metadata") or {})
-                for extra_k in (
-                    "component_type",
-                    "runnable",
-                    "settings_cmd",
-                    "embedded_icon",
-                    "fallback_icon",
-                    "exec",
-                    "icon_url",
-                ):
+                for extra_k in EXTRA_METADATA_KEYS:
                     if extra_k in item and item[extra_k] not in (None, ""):
                         meta[extra_k] = item[extra_k]
                 item["metadata"] = meta
@@ -91,7 +84,7 @@ def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str,
                 items.append(item)
     if items:
         fp_src = json.dumps(catalog, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        cat_fp = hashlib.sha256(fp_src).hexdigest()[:16]
+        cat_fp = "v2:" + hashlib.sha256(fp_src).hexdigest()[:16]
         if db.get_kv("catalog_fingerprint") != cat_fp or db.count_apps() < len(items):
             db.upsert_apps(items)
             db.set_kv("catalog_fingerprint", cat_fp)
@@ -151,6 +144,9 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self.db = StoreDB()
         self.catalog = load_catalog()
         self.catalog_items = seed_catalog_into_db(self.db, self.catalog)
+        self._catalog_by_id: dict[str, dict[str, Any]] = {
+            str(item["id"]): dict(item) for item in self.catalog_items if item.get("id")
+        }
 
         self.flatpak = FlatpakBackend(self.db)
         self.github = GitHubBackend(self.db)
@@ -169,7 +165,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._built_pages: dict[str, Gtk.Widget] = {}
         self._page_factories: dict[str, Callable[[], Gtk.Widget]] = {}
         self._drivers_scanned = False
-        self._tab_dirty = {"installed": True, "sadeem": True, "categories": True}
+        self._tab_dirty = {"installed": True, "sadeem": True, "external": True, "categories": True}
         self._last_updates_auto_check: Optional[float] = None
         self._checking_apps = False
         self._recheck_apps_pending = False
@@ -202,6 +198,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
     @property
     def _sadeem_page(self) -> SadeemAppsPage:
         return self._ensure_page("sadeem")  # type: ignore[return-value]
+
+    @property
+    def _external_page(self) -> ExternalAppsPage:
+        return self._ensure_page("external")  # type: ignore[return-value]
 
     @property
     def _categories_page(self) -> CategoriesPage:
@@ -241,6 +241,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         nav_items = [
             ("explore", "nav_explore", ["compass-symbolic", "system-search-symbolic"]),
             ("sadeem", "nav_sadeem", ["sadeem-logo", "start-here-symbolic"]),
+            ("external", "nav_external", ["applications-internet-symbolic", "globe-symbolic", "network-workgroup-symbolic"]),
             ("categories", "nav_categories", ["view-grid-symbolic"]),
             ("installed", "nav_installed", ["view-list-symbolic"]),
             ("updates", "nav_updates", ["software-update-available-symbolic"]),
@@ -338,6 +339,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._page_factories = {
             "explore": lambda: self._explore_page,
             "sadeem": lambda: SadeemAppsPage(on_open_app=self.open_app_details),
+            "external": lambda: ExternalAppsPage(on_open_app=self.open_app_details),
             "categories": lambda: CategoriesPage(
                 on_open_app=self.open_app_details,
                 on_refresh_requested=self._refresh_categories_async,
@@ -382,6 +384,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             on_uninstall=self.prompt_uninstall_app,
             on_launch=self.launch_app,
             on_open_settings=self.open_app_settings,
+            on_cancel_task=self.queue_mgr.cancel_task,
         )
 
     def _build_filter_popover(self) -> Gtk.Popover:
@@ -516,6 +519,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             if self._tab_dirty.get("sadeem", True):
                 self._tab_dirty["sadeem"] = False
                 self._refresh_sadeem_async()
+        elif nav_id == "external":
+            if self._tab_dirty.get("external", True):
+                self._tab_dirty["external"] = False
+                self._refresh_external_async()
         elif nav_id == "categories":
             if self._tab_dirty.get("categories", True):
                 self._tab_dirty["categories"] = False
@@ -728,6 +735,30 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
         self._submit_bg(_worker)
 
+    def _list_external_apps(self) -> list[dict[str, Any]]:
+        gh_apps = self.db.list_apps(backend="github", limit=120)
+        dbox_apps = self.db.list_apps(backend="distrobox", limit=60)
+        combined = gh_apps + dbox_apps
+        combined.sort(key=lambda a: (int(a.get("popularity_rank") or 0), str(a.get("name") or "")), reverse=True)
+        return combined
+
+    def _refresh_external_async(self) -> None:
+        def _worker() -> None:
+            apps = self._list_external_apps()
+            inst_ids = self._all_installed_ids()
+            upd_ids = self._all_update_ids()
+            if not self._closing:
+                GLib.idle_add(
+                    lambda a=apps, i=inst_ids, u=upd_ids: (
+                        self._external_page.populate(a, i, u),
+                        False,
+                    )[1]
+                    if "external" in self._built_pages
+                    else False
+                )
+
+        self._submit_bg(_worker)
+
     def _refresh_categories_async(self) -> None:
         if "categories" not in self._built_pages:
             return
@@ -834,6 +865,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 )
 
             sadeem_apps = self.db.list_apps(backend="system", limit=40) if "sadeem" in built else []
+            external_apps = self._list_external_apps() if "external" in built else []
             installed_merged = self._build_installed_merged_list() if "installed" in built else []
 
             def _apply() -> bool:
@@ -849,6 +881,8 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                     )
                 if "sadeem" in self._built_pages and sadeem_apps:
                     self._sadeem_page.populate(sadeem_apps)
+                if "external" in self._built_pages and external_apps:
+                    self._external_page.populate(external_apps, inst_ids, upd_ids)
                 if "categories" in self._built_pages:
                     self._refresh_categories_async()
                 if "installed" in self._built_pages and installed_merged:
@@ -883,17 +917,40 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             )
         )
 
+    def _with_catalog_defaults(self, app: dict[str, Any]) -> dict[str, Any]:
+        """Merge authoritative catalog.json fields under a DB record so install/release metadata is never lost."""
+        aid = str(app.get("id", ""))
+        cat_base = self._catalog_by_id.get(aid)
+        if not cat_base:
+            return dict(app)
+        merged = dict(cat_base)
+        for k, v in app.items():
+            if k == "metadata" and isinstance(v, dict):
+                comb_meta = dict(cat_base.get("metadata") or {})
+                comb_meta.update({mk: mv for mk, mv in v.items() if mv not in (None, "")})
+                merged["metadata"] = comb_meta
+            elif v not in (None, ""):
+                merged[k] = v
+        return merged
+
+    def _latest_task_for_app(self, aid: str) -> Optional[QueueTask]:
+        latest: Optional[QueueTask] = None
+        for tk in self.queue_mgr.list_tasks():
+            if tk.app_id == aid and tk.status in ("queued", "running", "retrying", "failed"):
+                latest = tk
+        return latest
+
     def _populate_details_state(self, app: dict[str, Any], initial_tab: str = "overview") -> None:
         aid = str(app.get("id", ""))
-        enriched = dict(app)
+        enriched = self._with_catalog_defaults(app)
         if aid in self._installed_flatpaks:
             enriched = _merge_installed_app(enriched, self._installed_flatpaks[aid])
         elif aid in self._installed_github:
             enriched = _merge_installed_app(enriched, self._installed_github[aid])
         elif aid in self._installed_distrobox:
             enriched = _merge_installed_app(enriched, self._installed_distrobox[aid])
-        elif app.get("backend") == "github":
-            enriched["scope"] = self.github.get_install_scope(app)
+        elif enriched.get("backend") == "github":
+            enriched["scope"] = self.github.get_install_scope(enriched)
 
         inst_ids = self._all_installed_ids()
         upd_ids = self._all_update_ids()
@@ -903,6 +960,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             has_update=(aid in upd_ids),
             is_busy=self.queue_mgr.has_active_app(aid),
             initial_tab=initial_tab,
+            active_task=self._latest_task_for_app(aid),
         )
 
     def open_app_details(self, app: dict[str, Any], initial_tab: str = "overview") -> None:
@@ -1091,6 +1149,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             dlg.present()
 
     def install_app(self, app: dict[str, Any]) -> None:
+        app = self._with_catalog_defaults(app)
         aid = str(app.get("id", ""))
         name = localize_field(app, "name") or aid
         backend = str(app.get("backend") or "flatpak")
@@ -1111,8 +1170,11 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             self._refresh_installed_async()
             if task.status == "done":
                 self._show_toast(t("toast_installed", name=name))
+            elif task.status == "failed":
+                err = str(task.error or "Unknown error")
+                self._show_toast(t("toast_install_failed", name=name, error=err))
 
-        self.queue_mgr.enqueue(
+        task = self.queue_mgr.enqueue(
             app_id=aid,
             title=f"{t('btn_install')}: {name}",
             action="install",
@@ -1120,11 +1182,18 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             runner=_runner,
             on_done=_done,
         )
+        if (
+            self._current_detail_app
+            and str(self._current_detail_app.get("id")) == aid
+            and self._nav_view.get_visible_page() == self._details_page
+        ):
+            self._populate_details_state(app)
+            self._details_page.sync_task_progress(task)
         self._refresh_all_views()
 
     def update_single_app(self, app_or_upd: dict[str, Any]) -> None:
         aid = str(app_or_upd.get("id", ""))
-        app = self.db.get_app(aid) or app_or_upd
+        app = self._with_catalog_defaults(self.db.get_app(aid) or app_or_upd)
         name = localize_field(app, "name") or aid
         backend = str(app.get("backend") or "flatpak")
 
@@ -1140,8 +1209,11 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 self._refresh_installed_async()
                 self.check_app_updates_async()
                 self._show_toast(t("toast_updated", name=name))
+            elif task.status == "failed":
+                err = str(task.error or "Unknown error")
+                self._show_toast(t("toast_install_failed", name=name, error=err))
 
-        self.queue_mgr.enqueue(
+        task = self.queue_mgr.enqueue(
             app_id=aid,
             title=f"{t('btn_update')}: {name}",
             action="update",
@@ -1149,6 +1221,13 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             runner=_runner,
             on_done=_done,
         )
+        if (
+            self._current_detail_app
+            and str(self._current_detail_app.get("id")) == aid
+            and self._nav_view.get_visible_page() == self._details_page
+        ):
+            self._populate_details_state(app)
+            self._details_page.sync_task_progress(task)
 
     def update_all_apps(self) -> None:
         fp_updates = [u for u in self._app_updates if u.get("backend") == "flatpak"]
@@ -1477,6 +1556,16 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 task,
                 other_app_updates_active=self._has_active_app_updates(),
             )
+        if (
+            task is not None
+            and self._current_detail_app is not None
+            and str(self._current_detail_app.get("id", "")) == task.app_id
+            and self._nav_view.get_visible_page() == self._details_page
+        ):
+            if task.status in ("done", "failed", "cancelled"):
+                fresh = self.db.get_app(task.app_id) or self._current_detail_app
+                self._populate_details_state(fresh)
+            self._details_page.sync_task_progress(task)
 
     def _show_toast(self, text: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(text))

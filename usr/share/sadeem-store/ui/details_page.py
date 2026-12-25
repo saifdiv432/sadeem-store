@@ -34,6 +34,7 @@ class DetailsPage(Adw.NavigationPage):
         on_uninstall: Callable[[dict[str, Any]], None],
         on_launch: Callable[[dict[str, Any]], None],
         on_open_settings: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_cancel_task: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(title="")
         self.on_install = on_install
@@ -41,7 +42,13 @@ class DetailsPage(Adw.NavigationPage):
         self.on_uninstall = on_uninstall
         self.on_launch = on_launch
         self.on_open_settings = on_open_settings
+        self.on_cancel_task = on_cancel_task
         self._app: Optional[dict[str, Any]] = None
+        self._active_task_id: Optional[str] = None
+        self._task_box: Optional[Gtk.Box] = None
+        self._task_status_lbl: Optional[Gtk.Label] = None
+        self._task_progress_bar: Optional[Gtk.ProgressBar] = None
+        self._task_cancel_btn: Optional[Gtk.Button] = None
 
         toolbar = Adw.ToolbarView()
         hbar = Adw.HeaderBar()
@@ -79,8 +86,10 @@ class DetailsPage(Adw.NavigationPage):
         has_update: bool,
         is_busy: bool = False,
         initial_tab: str = "overview",
+        active_task: Any = None,
     ) -> None:
         self._app = app
+        self._active_task_id = None
         self._clear()
         title_str = localize_field(app, "name") or str(app.get("id", ""))
         self.set_title(title_str)
@@ -163,6 +172,49 @@ class DetailsPage(Adw.NavigationPage):
 
         header.append(actions)
         self._root.append(header)
+
+        # 1b. Inline live download/install progress & error banner
+        task_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        task_box.add_css_class("card")
+        task_box.set_margin_top(2)
+        task_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        task_inner.set_margin_top(12)
+        task_inner.set_margin_bottom(12)
+        task_inner.set_margin_start(14)
+        task_inner.set_margin_end(14)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        status_lbl = Gtk.Label(label="", xalign=0)
+        status_lbl.set_hexpand(True)
+        status_lbl.set_wrap(True)
+        top_row.append(status_lbl)
+
+        cancel_btn = Gtk.Button(label=t("btn_cancel"))
+        cancel_btn.add_css_class("pill")
+        cancel_btn.set_valign(Gtk.Align.CENTER)
+        cancel_btn.connect(
+            "clicked",
+            lambda _b: self.on_cancel_task(self._active_task_id)
+            if (self.on_cancel_task and self._active_task_id)
+            else None,
+        )
+        top_row.append(cancel_btn)
+        task_inner.append(top_row)
+
+        pbar = Gtk.ProgressBar()
+        pbar.set_show_text(True)
+        task_inner.append(pbar)
+
+        task_box.append(task_inner)
+        task_box.set_visible(False)
+        self._root.append(task_box)
+        self._task_box = task_box
+        self._task_status_lbl = status_lbl
+        self._task_progress_bar = pbar
+        self._task_cancel_btn = cancel_btn
+
+        if active_task is not None:
+            self.sync_task_progress(active_task)
 
         # 2. Five-fact bar [Size, Version, License, Sandbox, Source]
         facts_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -361,6 +413,53 @@ class DetailsPage(Adw.NavigationPage):
 
         if initial_tab in ("overview", "whatsnew", "permissions"):
             view_stack.set_visible_child_name(initial_tab)
+
+    def sync_task_progress(self, task: Any) -> None:
+        """Update inline progress bar, speed, or error message for the currently shown app."""
+        if not self._app or not self._task_box or not self._task_status_lbl or not self._task_progress_bar:
+            return
+        if str(getattr(task, "app_id", "")) != str(self._app.get("id", "")):
+            return
+
+        status = str(getattr(task, "status", ""))
+        self._active_task_id = str(getattr(task, "task_id", "")) or None
+        self._task_status_lbl.remove_css_class("error")
+
+        if status in ("queued", "running", "retrying"):
+            self._task_box.set_visible(True)
+            self._task_progress_bar.set_visible(True)
+            if self._task_cancel_btn:
+                self._task_cancel_btn.set_visible(self.on_cancel_task is not None)
+            frac = max(0.0, min(1.0, float(getattr(task, "progress", 0.0) or 0.0)))
+            self._task_progress_bar.set_fraction(frac)
+            pct = int(round(frac * 100))
+            dl_b = int(getattr(task, "downloaded_bytes", 0) or 0)
+            tot_b = int(getattr(task, "total_bytes", 0) or 0)
+            spd = float(getattr(task, "speed_mbps", 0.0) or 0.0)
+            if tot_b > 0:
+                self._task_progress_bar.set_text(f"{pct}%  ({format_bytes(dl_b)} / {format_bytes(tot_b)})")
+            elif pct > 0:
+                self._task_progress_bar.set_text(f"{pct}%")
+            else:
+                self._task_progress_bar.set_text(t("details_installing_status"))
+                self._task_progress_bar.pulse()
+            msg = str(getattr(task, "message", "") or "")
+            if not msg:
+                _seq, logs = task.snapshot_logs() if hasattr(task, "snapshot_logs") else (0, [])
+                msg = logs[-1] if logs else t("details_installing_status")
+            if spd > 0.05:
+                msg = f"{msg}  ·  {spd:.1f} MB/s"
+            self._task_status_lbl.set_text(msg)
+        elif status == "failed":
+            self._task_box.set_visible(True)
+            self._task_progress_bar.set_visible(False)
+            if self._task_cancel_btn:
+                self._task_cancel_btn.set_visible(False)
+            err = str(getattr(task, "error", "") or t("details_installing_status"))
+            self._task_status_lbl.add_css_class("error")
+            self._task_status_lbl.set_text(f"⚠ {err}")
+        else:
+            self._task_box.set_visible(False)
 
     def _open_url(self, url: str) -> None:
         try:

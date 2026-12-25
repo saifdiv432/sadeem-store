@@ -16,6 +16,32 @@ DEFAULT_DB_PATH = os.path.expanduser("~/.cache/sadeem-store/store.db")
 _AR_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 _AR_ALEF_RE = re.compile(r"[أإآٱ]")
 
+# Non-column catalog fields preserved inside metadata_json and promoted back on read
+EXTRA_METADATA_KEYS = (
+    "release_source",
+    "release_page_url",
+    "download_url_regex",
+    "asset_regex",
+    "fallback_url",
+    "expected_sha256",
+    "binary_name",
+    "extra_binaries",
+    "system_binary",
+    "desktop_id",
+    "desktop_categories",
+    "startup_wm_class",
+    "ensure_user_dirs",
+    "post_install_flatpak_remote",
+    "embedded_icon",
+    "fallback_icon",
+    "component_type",
+    "runnable",
+    "settings_cmd",
+    "exec",
+    "check_paths",
+    "icon_url",
+)
+
 
 def normalize_search_text(text: str) -> str:
     """
@@ -252,8 +278,12 @@ class StoreDB:
         for bcol in ("verified", "featured", "sadeem_pick", "popular"):
             d[bcol] = bool(d.get(bcol, 0))
         d["popularity_rank"] = int(d.get("popularity_rank") or 0)
-        if not d.get("icon_url") and isinstance(d.get("metadata"), dict):
-            d["icon_url"] = str(d["metadata"].get("icon_url") or "")
+        meta = d.get("metadata")
+        if isinstance(meta, dict):
+            for extra_k in EXTRA_METADATA_KEYS:
+                if extra_k in meta and meta[extra_k] not in (None, ""):
+                    if extra_k not in d or d.get(extra_k) in (None, ""):
+                        d[extra_k] = meta[extra_k]
         return d
 
     def upsert_apps(self, apps: list[dict[str, Any]]) -> int:
@@ -296,7 +326,10 @@ class StoreDB:
                 permissions_json = json.dumps(app.get("permissions") or [], ensure_ascii=False)
                 screenshots_json = json.dumps(app.get("screenshots") or [], ensure_ascii=False)
                 releases_json = json.dumps(app.get("releases") or [], ensure_ascii=False)
-                metadata_json = json.dumps(app.get("metadata") or {}, ensure_ascii=False)
+                merged_meta: dict[str, Any] = dict(app.get("metadata") or {}) if isinstance(app.get("metadata"), dict) else {}
+                for extra_k in EXTRA_METADATA_KEYS:
+                    if extra_k in app and app[extra_k] not in (None, ""):
+                        merged_meta[extra_k] = app[extra_k]
                 updated_at = float(app.get("updated_at") or now)
 
                 # Merge existing search terms/fields if row already exists so catalog Arabic names
@@ -304,11 +337,21 @@ class StoreDB:
                 prev = cur.execute(
                     """
                     SELECT name_ar, summary, summary_ar, description, description_ar,
-                           developer, search_blob, icon
+                           developer, search_blob, icon, metadata_json
                     FROM apps WHERE id = ?
                     """,
                     (app_id,),
                 ).fetchone()
+                if prev:
+                    try:
+                        prev_meta = json.loads(prev["metadata_json"] or "{}")
+                        if isinstance(prev_meta, dict):
+                            combined = dict(prev_meta)
+                            combined.update(merged_meta)
+                            merged_meta = combined
+                    except Exception:
+                        pass
+                metadata_json = json.dumps(merged_meta, ensure_ascii=False)
                 if prev:
                     if not name_ar and prev["name_ar"]:
                         name_ar = str(prev["name_ar"])
