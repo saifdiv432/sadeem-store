@@ -441,15 +441,49 @@ class GitHubBackend:
             "Type=Application",
             f"Name={name}",
             f"Name[ar]={name_ar}",
-            f"Comment={summary}",
-            f"Comment[ar]={summary_ar}",
-            f"Path={app_dir}",
-            f'Exec="{launch_target}" %U',
-            f"Icon={icon_value}",
-            "Terminal=false",
-            f"Categories={categories}",
-            "StartupNotify=true",
         ]
+        try:
+            from catalog_i18n import get_catalog_translation
+            from i18n import SUPPORTED_LANGS
+
+            for lang_code in SUPPORTED_LANGS:
+                if lang_code in ("en", "ar"):
+                    continue
+                dk = "zh_CN" if lang_code == "zh" else lang_code
+                loc_name = get_catalog_translation(app_id, "name", lang_code)
+                if loc_name and loc_name != name:
+                    lines.append(f"Name[{dk}]={loc_name}")
+        except Exception:
+            pass
+        lines.extend(
+            [
+                f"Comment={summary}",
+                f"Comment[ar]={summary_ar}",
+            ]
+        )
+        try:
+            from catalog_i18n import get_catalog_translation
+            from i18n import SUPPORTED_LANGS
+
+            for lang_code in SUPPORTED_LANGS:
+                if lang_code in ("en", "ar"):
+                    continue
+                dk = "zh_CN" if lang_code == "zh" else lang_code
+                loc_sum = get_catalog_translation(app_id, "summary", lang_code)
+                if loc_sum:
+                    lines.append(f"Comment[{dk}]={loc_sum}")
+        except Exception:
+            pass
+        lines.extend(
+            [
+                f"Path={app_dir}",
+                f'Exec="{launch_target}" %U',
+                f"Icon={icon_value}",
+                "Terminal=false",
+                f"Categories={categories}",
+                "StartupNotify=true",
+            ]
+        )
         wm_class = str(app_entry.get("startup_wm_class") or "").strip()
         if wm_class:
             lines.append(f"StartupWMClass={wm_class}")

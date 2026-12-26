@@ -13,7 +13,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
-from i18n import t
+from i18n import localize_field, t
 from ui.widgets import safe_icon_name
 from utils import format_bytes
 
@@ -391,7 +391,7 @@ class UpdatesPage(Gtk.ScrolledWindow):
         for upd in self._app_updates:
             row = Adw.ActionRow()
             row.set_use_markup(False)
-            row.set_title(str(upd.get("name") or upd.get("id")))
+            row.set_title(localize_field(upd, "name") or str(upd.get("id") or ""))
             parts = []
             if upd.get("version"):
                 parts.append(f"→ v{upd['version']}")

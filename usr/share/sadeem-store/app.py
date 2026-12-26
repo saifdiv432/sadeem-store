@@ -1591,14 +1591,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
 
     def _on_close_request(self, *_args: Any) -> bool:
         if not getattr(self, "_force_closing", False) and self.queue_mgr.active_count() > 0:
-            heading = "توجد عمليات تثبيت أو تحديث جارية" if is_rtl() else "Active Operations in Progress"
-            body = (
-                "إغلاق المتجر الآن سيوقف عمليات التثبيت أو التحديث النشطة فوراً. هل تريد البقاء مفتوحاً حتى تكتمل؟"
-                if is_rtl()
-                else "Closing Sadeem Store now will cancel active installations or system updates. Keep the window open until they finish?"
-            )
-            stay_lbl = "البقاء مفتوحاً" if is_rtl() else "Keep Open"
-            quit_lbl = "إلغاء العمليات والإغلاق" if is_rtl() else "Cancel & Close"
+            heading = t("close_active_ops_title")
+            body = t("close_active_ops_body")
+            stay_lbl = t("close_active_ops_stay")
+            quit_lbl = t("close_active_ops_quit")
             if hasattr(Adw, "AlertDialog"):
                 dlg = Adw.AlertDialog.new(heading, body)
                 dlg.add_response("stay", stay_lbl)

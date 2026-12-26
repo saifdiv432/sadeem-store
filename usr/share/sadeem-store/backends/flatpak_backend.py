@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Callable, Optional
 
 from db import StoreDB
-from i18n import t
+from i18n import SUPPORTED_LANGS, _match_lang, t
 from utils import (
     USER_AGENT,
     run_command_with_network_retry,
@@ -329,6 +329,7 @@ class FlatpakBackend:
 
                         name = ""
                         name_ar = ""
+                        i18n_fields: dict[str, dict[str, str]] = {}
                         search_terms: list[str] = []
                         for n_el in elem.findall("name"):
                             lang = n_el.attrib.get("{http://www.w3.org/XML/1998/namespace}lang", "")
@@ -337,8 +338,12 @@ class FlatpakBackend:
                                 search_terms.append(txt)
                             if not lang and not name:
                                 name = txt
-                            elif lang.startswith("ar") and not name_ar:
-                                name_ar = txt
+                            elif lang:
+                                mlang = _match_lang(lang)
+                                if mlang == "ar" and not name_ar:
+                                    name_ar = txt
+                                elif mlang and mlang not in ("en", "ar") and mlang in SUPPORTED_LANGS:
+                                    i18n_fields.setdefault(mlang, {}).setdefault("name", txt)
 
                         summary = ""
                         summary_ar = ""
@@ -349,8 +354,12 @@ class FlatpakBackend:
                                 search_terms.append(txt)
                             if not lang and not summary:
                                 summary = txt
-                            elif lang.startswith("ar") and not summary_ar:
-                                summary_ar = txt
+                            elif lang:
+                                mlang = _match_lang(lang)
+                                if mlang == "ar" and not summary_ar:
+                                    summary_ar = txt
+                                elif mlang and mlang not in ("en", "ar") and mlang in SUPPORTED_LANGS:
+                                    i18n_fields.setdefault(mlang, {}).setdefault("summary", txt)
 
                         for kw_el in elem.findall("keywords/keyword"):
                             kw_txt = (kw_el.text or "").strip()
@@ -464,6 +473,7 @@ class FlatpakBackend:
                                 "screenshots": screenshots[:6],
                                 "releases": releases,
                                 "sandbox_level": "strict",
+                                "metadata": ({"i18n": i18n_fields} if i18n_fields else {}),
                                 "search_terms": search_terms,
                             }
                         )

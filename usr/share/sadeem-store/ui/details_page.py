@@ -308,7 +308,7 @@ class DetailsPage(Adw.NavigationPage):
         ov_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         ov_box.set_margin_top(12)
         meta = app.get("metadata") or {}
-        req_txt = localize_field(meta, "requirements")
+        req_txt = localize_field(app, "requirements") or localize_field(meta, "requirements")
         if req_txt:
             req_grp = Adw.PreferencesGroup()
             req_row = Adw.ActionRow(title=t("davinci_req_badge"), subtitle=req_txt)
@@ -406,11 +406,11 @@ class DetailsPage(Adw.NavigationPage):
         pf_box.append(perm_grp)
 
         files_grp = Adw.PreferencesGroup(title=t("details_files_title"))
-        id_row = Adw.ActionRow(title="ID", subtitle=str(app.get("id") or ""))
+        id_row = Adw.ActionRow(title=t("details_files_id"), subtitle=str(app.get("id") or ""))
         id_row.set_use_markup(False)
         files_grp.add(id_row)
         if app.get("repo"):
-            repo_row = Adw.ActionRow(title="Repository", subtitle=str(app["repo"]))
+            repo_row = Adw.ActionRow(title=t("details_files_repo"), subtitle=str(app["repo"]))
             repo_row.set_use_markup(False)
             files_grp.add(repo_row)
         pf_box.append(files_grp)

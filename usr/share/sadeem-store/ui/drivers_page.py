@@ -14,7 +14,7 @@ from gi.repository import Adw, GLib, Gtk
 
 from backends.drivers_backend import DriversBackend
 from backends.queue_manager import QueueManager, QueueTask
-from i18n import is_rtl, t
+from i18n import t
 from ui.widgets import safe_icon_name
 
 
@@ -455,19 +455,11 @@ class DriversPage(Gtk.ScrolledWindow):
                 err_lbl.set_visible(True)
                 return
             if not all(32 <= ord(ch) <= 126 for ch in pw):
-                err_lbl.set_label(
-                    "يجب كتابة كلمة المرور بأحرف أو أرقام إنجليزية فقط (US-ASCII) لأن شاشة UEFI عند الإقلاع لا تدعم العربية."
-                    if is_rtl()
-                    else "Password must use English letters/digits (US-ASCII) only because UEFI MOK Manager does not support non-ASCII keyboards at boot."
-                )
+                err_lbl.set_label(t("drivers_mok_ascii_only"))
                 err_lbl.set_visible(True)
                 return
             if pw != pw2:
-                err_lbl.set_label(
-                    "كلمتا المرور غير متطابقتين."
-                    if is_rtl()
-                    else "Passwords do not match."
-                )
+                err_lbl.set_label(t("drivers_mok_mismatch"))
                 err_lbl.set_visible(True)
                 return
             close_fn()

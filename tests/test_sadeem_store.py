@@ -44,7 +44,16 @@ from backends.system_backend import (
     classify_ostree_transaction,
 )
 from db import StoreDB, normalize_search_text
-from i18n import SUPPORTED_LANGS, TRANSLATIONS, set_lang, t
+from i18n import (
+    SUPPORTED_LANGS,
+    TRANSLATIONS,
+    detect_system_lang,
+    get_lang,
+    is_rtl,
+    localize_field,
+    set_lang,
+    t,
+)
 from utils import (
     ArchiveSecurityError,
     DownloadIntegrityError,
@@ -106,21 +115,127 @@ class TestCatalogAndI18n(unittest.TestCase):
         self.assertEqual(ext_by_id["misterDM"]["backend"], "github")
         self.assertEqual(ext_by_id["zapfast"]["backend"], "github")
 
-    def test_i18n_all_10_languages_parity(self):
-        expected_10 = ("en", "ar", "fr", "es", "de", "tr", "ru", "pt", "it", "zh")
-        self.assertEqual(tuple(SUPPORTED_LANGS), expected_10)
-        en_keys = set(TRANSLATIONS["en"].keys())
-        for lang in expected_10:
+    def test_i18n_all_18_languages_parity(self):
+        import re
+
+        expected_18 = (
+            "en", "ar", "fr", "es", "de", "tr", "ru", "pt", "it", "zh",
+            "hi", "ur", "ms", "id", "fa", "ps", "uz", "tk",
+        )
+        self.assertEqual(tuple(SUPPORTED_LANGS), expected_18)
+        en_map = TRANSLATIONS["en"]
+        en_keys = set(en_map.keys())
+        ph_re = re.compile(r"\{[a-zA-Z0-9_]+\}")
+
+        for lang in expected_18:
             self.assertIn(lang, TRANSLATIONS)
             self.assertEqual(set(TRANSLATIONS[lang].keys()), en_keys, f"Key mismatch in {lang}")
             for k, v in TRANSLATIONS[lang].items():
                 self.assertTrue(isinstance(v, str) and bool(v.strip()), f"{lang}.{k} empty")
-        set_lang("ar")
-        self.assertEqual(t("app_title"), "متجر سديم")
-        set_lang("fr")
-        self.assertEqual(t("app_title"), "Boutique Sadeem")
-        set_lang("en")
-        self.assertEqual(t("app_title"), "Sadeem Store")
+                en_phs = set(ph_re.findall(en_map[k]))
+                lang_phs = set(ph_re.findall(v))
+                self.assertEqual(lang_phs, en_phs, f"Placeholder mismatch in {lang}.{k}: {lang_phs} != {en_phs}")
+
+        # Verify prs / fa_AF -> fa mapping and unknown locale -> en fallback
+        try:
+            for variant in ("prs", "prs_AF.UTF-8", "fa_AF", "fa-AF", "fa_AF.UTF-8"):
+                self.assertEqual(set_lang(variant), "fa", f"Expected {variant} -> fa")
+                self.assertEqual(get_lang(), "fa")
+                self.assertTrue(is_rtl())
+                with unittest.mock.patch.dict(os.environ, {"SADEEM_STORE_LANG": variant}):
+                    self.assertEqual(detect_system_lang(), "fa")
+
+            self.assertEqual(set_lang("xx_UNKNOWN"), "en")
+            self.assertEqual(get_lang(), "en")
+            self.assertFalse(is_rtl())
+
+            # Verify RTL detection for ar, ur, fa, ps, he, prs and LTR for others
+            for rtl_lang in ("ar", "ur", "fa", "ps"):
+                set_lang(rtl_lang)
+                self.assertTrue(is_rtl(), f"Expected is_rtl() True for {rtl_lang}")
+            for rtl_code in ("ar", "ur", "fa", "ps", "he", "prs", "fa_AF"):
+                self.assertTrue(is_rtl(rtl_code), f"Expected is_rtl({rtl_code!r}) True")
+            for ltr_lang in ("en", "fr", "es", "de", "tr", "ru", "pt", "it", "zh", "hi", "ms", "id", "uz", "tk"):
+                set_lang(ltr_lang)
+                self.assertFalse(is_rtl(), f"Expected is_rtl() False for {ltr_lang}")
+
+            # Spot-check titles across languages
+            set_lang("ar")
+            self.assertEqual(t("app_title"), "متجر سديم")
+            set_lang("fr")
+            self.assertEqual(t("app_title"), "Boutique Sadeem")
+            set_lang("hi")
+            self.assertEqual(t("app_title"), "सदीम स्टोर")
+            set_lang("ur")
+            self.assertEqual(t("app_title"), "سدیم اسٹور")
+            set_lang("fa")
+            self.assertEqual(t("app_title"), "فروشگاه سدیم")
+            set_lang("ps")
+            self.assertEqual(t("app_title"), "د سدیم پلورنځی")
+            set_lang("uz")
+            self.assertEqual(t("app_title"), "Sadeem doʻkoni")
+            set_lang("tk")
+            self.assertEqual(t("app_title"), "Sadeem dükany")
+
+            # Non-Arabic RTL languages must NEVER receive Arabic `_ar` text for unmapped apps
+            unmapped_app = {
+                "id": "org.example.UnmappedApp",
+                "name": "Example App",
+                "name_ar": "تطبيق تجريبي",
+                "summary": "English summary",
+                "summary_ar": "ملخص عربي",
+            }
+            for rtl_non_ar in ("ur", "fa", "ps"):
+                set_lang(rtl_non_ar)
+                self.assertEqual(localize_field(unmapped_app, "name"), "Example App")
+                self.assertEqual(localize_field(unmapped_app, "summary"), "English summary")
+            set_lang("ar")
+            self.assertEqual(localize_field(unmapped_app, "name"), "تطبيق تجريبي")
+            self.assertEqual(localize_field(unmapped_app, "summary"), "ملخص عربي")
+
+            # Verify full 18-language catalog coverage across all catalog apps
+            cat = load_catalog()
+            all_cat_apps = (
+                list(cat["sadeem_apps"])
+                + list(cat["distrobox_apps"])
+                + list(cat["third_party_apps"])
+                + list(cat["flathub_picks"])
+            )
+            for lang in expected_18:
+                set_lang(lang)
+                for app in all_cat_apps:
+                    loc_sum = localize_field(app, "summary")
+                    self.assertTrue(bool(loc_sum.strip()), f"Empty summary for {lang}.{app['id']}")
+                    if lang != "ar" and app.get("summary_ar") and app.get("summary") != app.get("summary_ar"):
+                        self.assertNotEqual(
+                            loc_sum,
+                            app["summary_ar"],
+                            f"Arabic summary leaked into {lang} for {app['id']}",
+                        )
+                    if app.get("description"):
+                        loc_desc = localize_field(app, "description")
+                        self.assertTrue(bool(loc_desc.strip()), f"Empty description for {lang}.{app['id']}")
+                        if lang != "ar" and app.get("description_ar"):
+                            self.assertNotEqual(
+                                loc_desc,
+                                app["description_ar"],
+                                f"Arabic description leaked into {lang} for {app['id']}",
+                            )
+
+            # Verify desktop file has all 17 non-en locale keys
+            desktop_path = os.path.join(REPO_ROOT, "usr", "share", "applications", "org.sadeem.Store.desktop")
+            with open(desktop_path, "r", encoding="utf-8") as df:
+                desktop_txt = df.read()
+            for dk in (
+                "ar", "fr", "es", "de", "tr", "ru", "pt", "it", "zh_CN",
+                "hi", "ur", "ms", "id", "fa", "ps", "uz", "tk",
+            ):
+                self.assertIn(f"Name[{dk}]=", desktop_txt)
+                self.assertIn(f"GenericName[{dk}]=", desktop_txt)
+                self.assertIn(f"Comment[{dk}]=", desktop_txt)
+        finally:
+            set_lang("en")
+            self.assertEqual(t("app_title"), "Sadeem Store")
 
     def test_embedded_and_appstream_icons_for_catalog(self):
         cat = load_catalog()
