@@ -157,17 +157,19 @@ class GitHubBackend:
             return "system_bundled"
         return "none"
 
-    def _github_api_get(self, url: str, cache_key: str, timeout: float = 12.0) -> Any:
+    def _github_api_get(self, url: str, cache_key: str, timeout: float = 12.0, *, force_refresh: bool = False) -> Any:
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "application/vnd.github+json",
         }
+        if force_refresh:
+            headers["Cache-Control"] = "no-cache"
         token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
         etag, cached_payload, _ = self.db.get_etag(cache_key)
-        if etag:
+        if etag and not force_refresh:
             headers["If-None-Match"] = etag
 
         req = urllib.request.Request(url, headers=headers)
@@ -189,10 +191,12 @@ class GitHubBackend:
                 return cached_payload
             raise
 
-    def _fetch_text_cached(self, url: str, cache_key: str, timeout: float = 12.0) -> str:
+    def _fetch_text_cached(self, url: str, cache_key: str, timeout: float = 12.0, *, force_refresh: bool = False) -> str:
         headers = {"User-Agent": USER_AGENT}
+        if force_refresh:
+            headers["Cache-Control"] = "no-cache"
         etag, cached_payload, _ = self.db.get_etag(cache_key)
-        if etag:
+        if etag and not force_refresh:
             headers["If-None-Match"] = etag
 
         req = urllib.request.Request(url, headers=headers)
@@ -213,7 +217,7 @@ class GitHubBackend:
                 return str(cached_payload["text"])
             raise
 
-    def resolve_latest_release(self, app_entry: dict[str, Any]) -> dict[str, Any]:
+    def resolve_latest_release(self, app_entry: dict[str, Any], *, force_refresh: bool = False) -> dict[str, Any]:
         """Resolve latest release asset URL, version, size, and SHA-256 (GitHub Releases or official url_regex)."""
         fallback_url = str(app_entry.get("fallback_url") or "")
         fallback_ver = str(app_entry.get("version") or "latest")
@@ -223,7 +227,7 @@ class GitHubBackend:
             dl_regex = str(app_entry.get("download_url_regex") or "").strip()
             if page_url and dl_regex:
                 try:
-                    page_text = self._fetch_text_cached(page_url, cache_key=f"urlre:{page_url}")
+                    page_text = self._fetch_text_cached(page_url, cache_key=f"urlre:{page_url}", force_refresh=force_refresh)
                     m = re.search(dl_regex, page_text)
                     if m:
                         dl_url = m.group(0).strip()
@@ -258,7 +262,7 @@ class GitHubBackend:
                 f"https://api.github.com/repos/{repo}/releases",
             ):
                 try:
-                    data = self._github_api_get(endpoint, cache_key=f"gh:{endpoint}")
+                    data = self._github_api_get(endpoint, cache_key=f"gh:{endpoint}", force_refresh=force_refresh)
                     releases = data if isinstance(data, list) else [data]
                     for rel in releases:
                         if not isinstance(rel, dict):
@@ -333,7 +337,7 @@ class GitHubBackend:
                 continue
         return ""
 
-    def check_updates(self, catalog_apps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def check_updates(self, catalog_apps: list[dict[str, Any]], *, force_refresh: bool = False) -> list[dict[str, Any]]:
         """Check installed user-space GitHub apps against latest releases."""
         installed = self.list_installed()
         updates: list[dict[str, Any]] = []
@@ -344,7 +348,7 @@ class GitHubBackend:
             if app_id not in installed:
                 continue
             cur_ver = str(installed[app_id].get("version") or "").lstrip("v")
-            rel = self.resolve_latest_release(app)
+            rel = self.resolve_latest_release(app, force_refresh=force_refresh)
             new_ver = str(rel.get("version") or "").lstrip("v")
             if new_ver and cur_ver and new_ver != cur_ver and rel.get("url"):
                 updates.append(

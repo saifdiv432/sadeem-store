@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Callable, Optional
 
 from db import StoreDB
+from i18n import t
 from utils import (
     USER_AGENT,
     run_command_with_network_retry,
@@ -792,19 +793,40 @@ class FlatpakBackend:
         proc_env = os.environ.copy()
         proc_env["LC_ALL"] = "C.UTF-8"
         proc_env.pop("LANGUAGE", None)
+
+        def _parse_rows(stdout_txt: str) -> list[dict[str, Any]]:
+            parsed: list[dict[str, Any]] = []
+            for line in (stdout_txt or "").splitlines():
+                parts = line.split("\t")
+                if not parts or not parts[0].strip():
+                    continue
+                app_id = parts[0].strip()
+                parsed.append(
+                    {
+                        "id": app_id,
+                        "name": parts[1].strip() if len(parts) > 1 else app_id,
+                        "version": parts[2].strip() if len(parts) > 2 else "",
+                        "origin": parts[3].strip() if len(parts) > 3 else "flathub",
+                        "download_size": parse_size_to_bytes(parts[4]) if len(parts) > 4 else 0,
+                        "backend": "flatpak",
+                    }
+                )
+            return parsed
+
+        cmd = [
+            "flatpak",
+            "remote-ls",
+            "--updates",
+            "--app",
+            "--columns=application,name,version,origin,download-size",
+        ]
         try:
             res = subprocess.run(
-                [
-                    "flatpak",
-                    "remote-ls",
-                    "--updates",
-                    "--app",
-                    "--columns=application,name,version,origin,download-size",
-                ],
+                cmd,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=25,
+                timeout=60,
                 check=False,
                 env=proc_env,
             )
@@ -815,23 +837,28 @@ class FlatpakBackend:
                 if raise_on_error:
                     raise RuntimeError(self.last_updates_error)
                 return []
-            updates: list[dict[str, Any]] = []
-            for line in res.stdout.splitlines():
-                parts = line.split("\t")
-                if not parts or not parts[0].strip():
-                    continue
-                app_id = parts[0].strip()
-                updates.append(
-                    {
-                        "id": app_id,
-                        "name": parts[1].strip() if len(parts) > 1 else app_id,
-                        "version": parts[2].strip() if len(parts) > 2 else "",
-                        "origin": parts[3].strip() if len(parts) > 3 else "flathub",
-                        "download_size": parse_size_to_bytes(parts[4]) if len(parts) > 4 else 0,
-                        "backend": "flatpak",
-                    }
+            return _parse_rows(res.stdout)
+        except subprocess.TimeoutExpired:
+            # Fallback to local cached metadata so slow Flathub summary sync does not blank out updates
+            try:
+                res_c = subprocess.run(
+                    cmd[:3] + ["--cached"] + cmd[3:],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                    env=proc_env,
                 )
-            return updates
+                if res_c.returncode == 0:
+                    self.last_updates_error = t("updates_flatpak_timeout_cached")
+                    return _parse_rows(res_c.stdout)
+            except Exception:
+                pass
+            self.last_updates_error = t("updates_flatpak_timeout")
+            if raise_on_error:
+                raise RuntimeError(self.last_updates_error)
+            return []
         except Exception as exc:
             self.last_updates_error = str(exc) or type(exc).__name__
             if raise_on_error:

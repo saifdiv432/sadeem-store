@@ -20,6 +20,15 @@ INTEL_IPU6_DEVICE_IDS = {"9a19", "465d", "a75d", "7d19", "4e19", "645d", "8a19",
 FINGERPRINT_VIDS = {"06cb", "27c6", "138a", "04f3", "1c7a", "2808"}
 DEDICATED_FINGERPRINT_VIDS = {"138a", "1c7a", "2808"}
 MOK_CERT_PATH = "/etc/pki/akmods/certs/public_key.der"
+SADEEM_IMAGE_REGISTRY_PREFIX = "ghcr.io/saifdiv432/"
+SADEEM_BASE_IMAGE_NAME = "sadeem"
+SADEEM_NVIDIA_IMAGE_NAME = "sadeem-nvidia"
+SADEEM_NVIDIA_580_IMAGE_NAME = "sadeem-nvidia-580xx"
+VALID_SADEEM_IMAGE_NAMES = {
+    SADEEM_BASE_IMAGE_NAME,
+    SADEEM_NVIDIA_IMAGE_NAME,
+    SADEEM_NVIDIA_580_IMAGE_NAME,
+}
 
 
 def validate_rpm_package_names(pkgs: list[str]) -> list[str]:
@@ -134,6 +143,43 @@ class DriversBackend:
         except Exception:
             pass
         return modules
+
+    def get_booted_ostree_image(self) -> dict[str, Any]:
+        """Inspect booted rpm-ostree container image reference for Sadeem prebuilt NVIDIA variant switching."""
+        info: dict[str, Any] = {
+            "image_ref": "",
+            "repo_name": "",
+            "tag": "45",
+            "is_sadeem_image": False,
+            "is_prebuilt_nvidia": False,
+            "layered_nvidia_pkgs": [],
+        }
+        try:
+            res = self._run_sync(["rpm-ostree", "status", "--json"], 10)
+            if res.returncode != 0 or not (res.stdout or "").strip():
+                return info
+            data = json.loads(res.stdout)
+            deps = data.get("deployments") or []
+            booted = next((d for d in deps if d.get("booted")), deps[0] if deps else None)
+            if not isinstance(booted, dict):
+                return info
+            raw_ref = str(booted.get("container-image-reference") or booted.get("origin") or "").strip()
+            info["image_ref"] = raw_ref
+            req_pkgs = [str(p).strip() for p in (booted.get("requested-packages") or []) if str(p).strip()]
+            info["layered_nvidia_pkgs"] = sorted(
+                p for p in req_pkgs if p.startswith(("akmod-nvidia", "xorg-x11-drv-nvidia"))
+            )
+            m = re.search(r"ghcr\.io/saifdiv432/(sadeem(?:-nvidia(?:-580xx)?)?)(?::([A-Za-z0-9._-]+))?", raw_ref)
+            if m:
+                repo_name = m.group(1)
+                tag = m.group(2) or "45"
+                info["repo_name"] = repo_name
+                info["tag"] = tag
+                info["is_sadeem_image"] = True
+                info["is_prebuilt_nvidia"] = repo_name in (SADEEM_NVIDIA_IMAGE_NAME, SADEEM_NVIDIA_580_IMAGE_NAME)
+        except Exception:
+            pass
+        return info
 
     def get_installed_and_staged_packages(self) -> set[str]:
         pkgs: set[str] = set()
@@ -424,6 +470,7 @@ class DriversBackend:
         all_devices = pci_devices + usb_devices
         loaded_modules = self.get_loaded_modules()
         installed_pkgs = self.get_installed_and_staged_packages()
+        booted_img = self.get_booted_ostree_image()
         sb_enabled, needs_mok = self.get_secure_boot_state()
         fw_updates = self.check_fwupd_updates()
 
@@ -431,6 +478,7 @@ class DriversBackend:
         layered_nvidia = sorted(
             p for p in installed_pkgs if p.startswith(("akmod-nvidia", "xorg-x11-drv-nvidia"))
         )
+        prebuilt_nvidia_active = bool(booted_img.get("is_prebuilt_nvidia"))
         nvidia_active = ("nvidia" in loaded_modules and not nouveau_loaded)
         if not nvidia_active and shutil.which("nvidia-smi"):
             try:
@@ -444,8 +492,14 @@ class DriversBackend:
             "active": False,
             "layered_inactive": False,
             "unsupported": False,
-            "layered_pkgs": layered_nvidia,
+            "layered_pkgs": list(booted_img.get("layered_nvidia_pkgs") or layered_nvidia),
             "gpu_names": [],
+            "on_sadeem_image": bool(booted_img.get("is_sadeem_image")),
+            "current_image_repo": str(booted_img.get("repo_name") or ""),
+            "current_image_tag": str(booted_img.get("tag") or "45"),
+            "prebuilt_active": prebuilt_nvidia_active,
+            "recommended_image": "",
+            "can_switch_prebuilt": False,
         }
 
         recommendations: list[dict[str, Any]] = []
@@ -486,37 +540,48 @@ class DriversBackend:
             if d["category"] == "gpu" and d.get("vendor_id") == "10de":
                 nvidia_state["has_gpu"] = True
                 nvidia_state["gpu_names"].append(d["name"])
-                if layered_nvidia and nvidia_active:
-                    nvidia_state["active"] = True
-                elif layered_nvidia and not nvidia_active:
-                    nvidia_state["layered_inactive"] = True
+                try:
+                    dev_val = int(d.get("device_id") or "0", 16)
+                except ValueError:
+                    dev_val = 0x2000
+                if dev_val and dev_val < 0x1340:
+                    nvidia_state["unsupported"] = True
+                    target_nv_img = ""
+                elif dev_val and dev_val < 0x1E00:
+                    target_nv_img = SADEEM_NVIDIA_580_IMAGE_NAME
                 else:
-                    try:
-                        dev_val = int(d.get("device_id") or "0", 16)
-                    except ValueError:
-                        dev_val = 0x2000
-                    if dev_val and dev_val < 0x1340:
-                        nvidia_state["unsupported"] = True
-                    elif dev_val and dev_val < 0x1E00:
-                        _add_rec(
-                            "nvidia",
-                            t("drivers_rec_nvidia_title", name=d["name"]),
-                            t("drivers_rec_nvidia_desc"),
-                            ["akmod-nvidia-580xx", "xorg-x11-drv-nvidia-580xx-cuda"],
-                            "gpu",
-                            needs_nvidia_kargs=True,
-                            needs_akmods=True,
-                        )
-                    else:
-                        _add_rec(
-                            "nvidia",
-                            t("drivers_rec_nvidia_title", name=d["name"]),
-                            t("drivers_rec_nvidia_desc"),
-                            ["akmod-nvidia", "xorg-x11-drv-nvidia-cuda"],
-                            "gpu",
-                            needs_nvidia_kargs=True,
-                            needs_akmods=True,
-                        )
+                    target_nv_img = SADEEM_NVIDIA_IMAGE_NAME
+                if target_nv_img:
+                    nvidia_state["recommended_image"] = target_nv_img
+                    if nvidia_state["on_sadeem_image"] and nvidia_state["current_image_repo"] != target_nv_img:
+                        nvidia_state["can_switch_prebuilt"] = True
+
+                if prebuilt_nvidia_active and (nvidia_active or not nouveau_loaded):
+                    nvidia_state["active"] = True
+                elif layered_nvidia and nvidia_active:
+                    nvidia_state["active"] = True
+                elif (layered_nvidia or prebuilt_nvidia_active) and not nvidia_active:
+                    nvidia_state["layered_inactive"] = True
+                elif target_nv_img == SADEEM_NVIDIA_580_IMAGE_NAME:
+                    _add_rec(
+                        "nvidia",
+                        t("drivers_rec_nvidia_title", name=d["name"]),
+                        t("drivers_rec_nvidia_desc"),
+                        ["akmod-nvidia-580xx", "xorg-x11-drv-nvidia-580xx-cuda"],
+                        "gpu",
+                        needs_nvidia_kargs=True,
+                        needs_akmods=True,
+                    )
+                elif target_nv_img == SADEEM_NVIDIA_IMAGE_NAME:
+                    _add_rec(
+                        "nvidia",
+                        t("drivers_rec_nvidia_title", name=d["name"]),
+                        t("drivers_rec_nvidia_desc"),
+                        ["akmod-nvidia", "xorg-x11-drv-nvidia-cuda"],
+                        "gpu",
+                        needs_nvidia_kargs=True,
+                        needs_akmods=True,
+                    )
             elif d["category"] == "gpu" and d.get("vendor_id") == "8086":
                 _add_rec(
                     "intel-gpu",
@@ -679,6 +744,41 @@ class DriversBackend:
             if rc_ak != 0:
                 raise RuntimeError(f"akmods failed ({rc_ak}): {out_ak.splitlines()[-1] if out_ak else ''}")
 
+        return {"ok": True, "reboot_required": True}
+
+    def switch_sadeem_image(
+        self,
+        target_image_name: str,
+        task_ctx: Any,
+        *,
+        image_tag: str = "45",
+        uninstall_layered_pkgs: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        """Atomically rebase between Sadeem base and prebuilt NVIDIA images (removing slow layered akmods)."""
+        name = str(target_image_name or "").strip()
+        if name not in VALID_SADEEM_IMAGE_NAMES:
+            raise ValueError(f"Unsupported Sadeem OS image variant: {name!r}")
+        tag = str(image_tag or "45").strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+            tag = "45"
+
+        self._prepare_ostree_transaction(task_ctx)
+        target_ref = f"ostree-image-signed:docker://{SADEEM_IMAGE_REGISTRY_PREFIX}{name}:{tag}"
+        argv = ["pkexec", "rpm-ostree", "rebase", target_ref]
+        if uninstall_layered_pkgs:
+            for pkg in validate_rpm_package_names(uninstall_layered_pkgs):
+                argv.append(f"--uninstall={pkg}")
+
+        task_ctx.log(f"Rebasing to prebuilt Sadeem image: {target_ref}")
+        task_ctx.set_progress(0.15)
+        rc, out = self._streaming_runner(
+            argv,
+            on_line=task_ctx.log,
+            cancel_event=task_ctx.cancel_event,
+        )
+        if rc != 0:
+            raise RuntimeError(f"Image rebase failed ({rc}): {out.splitlines()[-1] if out else ''}")
+        task_ctx.set_progress(1.0)
         return {"ok": True, "reboot_required": True}
 
     def uninstall_drivers(self, packages: list[str], task_ctx: Any, *, remove_nvidia_kargs: bool = True) -> dict[str, Any]:

@@ -2503,12 +2503,15 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
                     fake_ai,
                     "antigravity",
                 )
-                dtxt = open(dpath, "r", encoding="utf-8").read()
+                with open(dpath, "r", encoding="utf-8") as dfp:
+                    dtxt = dfp.read()
                 wrapper_path = os.path.join(app_dir, "sadeem-launch.sh")
                 self.assertTrue(os.path.isfile(wrapper_path))
-                self.assertIn("APPIMAGE_EXTRACT_AND_RUN=1", open(wrapper_path, "r", encoding="utf-8").read())
-                self.assertIn("sadeem-app-doctor", open(wrapper_path, "r", encoding="utf-8").read())
-                self.assertIn("chrome-sandbox", open(wrapper_path, "r", encoding="utf-8").read())
+                with open(wrapper_path, "r", encoding="utf-8") as wfp:
+                    wtxt = wfp.read()
+                self.assertIn("APPIMAGE_EXTRACT_AND_RUN=1", wtxt)
+                self.assertIn("sadeem-app-doctor", wtxt)
+                self.assertIn("chrome-sandbox", wtxt)
                 self.assertIn(f'Exec="{wrapper_path}" %U', dtxt)
                 self.assertIn(f"Path={app_dir}", dtxt)
                 self.assertIn("@accent_bg_color", SADEEM_STORE_CSS)
@@ -2521,6 +2524,96 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
                     self.assertIn("sadeem-secondary-btn", usrc)
             finally:
                 db2.close()
+
+    def test_v124_flatpak_timeout_cached_fallback_parallel_updates_and_nvidia_image_rebase(self):
+        import subprocess
+        from unittest import mock
+        from backends.drivers_backend import DriversBackend
+        from backends.flatpak_backend import FlatpakBackend
+
+        # 1. Flatpak list_updates falls back to --cached on TimeoutExpired with clean localized message
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = StoreDB(os.path.join(tmpdir, "s.db"))
+            try:
+                fp = FlatpakBackend(db)
+                calls = []
+                def _fake_run(argv, **kwargs):
+                    calls.append((argv, kwargs.get("timeout")))
+                    if "--cached" not in argv:
+                        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout", 60))
+                    return subprocess.CompletedProcess(
+                        argv,
+                        0,
+                        stdout="org.kde.krita\tKrita\t5.2\tflathub\t12 MB\n",
+                        stderr="",
+                    )
+                with mock.patch.object(fp, "has_flatpak", return_value=True):
+                    with mock.patch("backends.flatpak_backend.subprocess.run", side_effect=_fake_run):
+                        upds = fp.list_updates()
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0][1], 60)
+                self.assertIn("--cached", calls[1][0])
+                self.assertEqual(len(upds), 1)
+                self.assertEqual(upds[0]["id"], "org.kde.krita")
+                self.assertNotIn("Command '[", fp.last_updates_error)
+            finally:
+                db.close()
+
+        # 2. Parallel app update check & force_refresh in app.py / github_backend.py
+        with open(os.path.join(SHARE_DIR, "app.py"), "r", encoding="utf-8") as f:
+            app_src = f.read()
+        self.assertIn("ThreadPoolExecutor", app_src)
+        self.assertIn("force_refresh=True", app_src)
+
+        # 3. DriversBackend booted Sadeem image detection & atomic prebuilt NVIDIA rebase
+        fake_status = json.dumps({
+            "deployments": [{
+                "booted": True,
+                "container-image-reference": "ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem:45",
+                "requested-packages": ["akmod-nvidia-580xx", "xorg-x11-drv-nvidia-580xx-cuda"],
+            }]
+        })
+        recorded_stream = []
+        def _fake_cmd(argv, timeout):
+            if argv[:2] == ["rpm-ostree", "status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=fake_status, stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        def _fake_stream(argv, on_line=None, cancel_event=None):
+            recorded_stream.append(argv)
+            return 0, "Rebase queued"
+
+        drv = DriversBackend(cmd_runner=_fake_cmd, streaming_runner=_fake_stream)
+        img_info = drv.get_booted_ostree_image()
+        self.assertTrue(img_info["is_sadeem_image"])
+        self.assertFalse(img_info["is_prebuilt_nvidia"])
+        self.assertEqual(img_info["repo_name"], "sadeem")
+        self.assertEqual(img_info["tag"], "45")
+        self.assertEqual(img_info["layered_nvidia_pkgs"], ["akmod-nvidia-580xx", "xorg-x11-drv-nvidia-580xx-cuda"])
+
+        class _Ctx:
+            cancel_event = None
+            def log(self, _m): pass
+            def set_progress(self, _f): pass
+
+        res = drv.switch_sadeem_image(
+            "sadeem-nvidia-580xx",
+            _Ctx(),
+            image_tag="45",
+            uninstall_layered_pkgs=["akmod-nvidia-580xx", "xorg-x11-drv-nvidia-580xx-cuda"],
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["reboot_required"])
+        self.assertEqual(
+            recorded_stream[-1],
+            [
+                "pkexec", "rpm-ostree", "rebase",
+                "ostree-image-signed:docker://ghcr.io/saifdiv432/sadeem-nvidia-580xx:45",
+                "--uninstall=akmod-nvidia-580xx",
+                "--uninstall=xorg-x11-drv-nvidia-580xx-cuda",
+            ],
+        )
+        with self.assertRaises(ValueError):
+            drv.switch_sadeem_image("evil-image", _Ctx())
 
 
 if __name__ == "__main__":

@@ -380,6 +380,14 @@ class UpdatesPage(Gtk.ScrolledWindow):
         self._apps_group.add(summary_row)
         self._app_rows.append(summary_row)
 
+        partial_err = str(getattr(self, "_apps_check_error", "") or "").strip()
+        if partial_err:
+            warn_row = Adw.ActionRow(title=partial_err)
+            warn_row.set_use_markup(False)
+            warn_row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["dialog-warning-symbolic"])))
+            self._apps_group.add(warn_row)
+            self._app_rows.append(warn_row)
+
         for upd in self._app_updates:
             row = Adw.ActionRow()
             row.set_use_markup(False)

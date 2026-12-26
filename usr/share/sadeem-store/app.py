@@ -1342,11 +1342,30 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
             apps_active = False
             fp_err = ""
             should_recheck = False
+            fp_upds: list[dict[str, Any]] = []
+            gh_upds: list[dict[str, Any]] = []
+            dbox_upds: list[dict[str, Any]] = []
             try:
-                fp_upds = self.flatpak.list_updates()
-                fp_err = str(getattr(self.flatpak, "last_updates_error", "") or "")
-                gh_upds = self.github.check_updates(self.catalog_items)
-                dbox_upds = self.distrobox.check_updates(self.catalog_items)
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    fut_fp = pool.submit(self.flatpak.list_updates)
+                    fut_gh = pool.submit(self.github.check_updates, self.catalog_items, force_refresh=True)
+                    fut_db = pool.submit(self.distrobox.check_updates, self.catalog_items)
+                    try:
+                        fp_upds = fut_fp.result() or []
+                    except Exception as exc_fp:
+                        fp_err = str(exc_fp)
+                    else:
+                        fp_err = str(getattr(self.flatpak, "last_updates_error", "") or "")
+                    try:
+                        gh_upds = fut_gh.result() or []
+                    except Exception:
+                        gh_upds = []
+                    try:
+                        dbox_upds = fut_db.result() or []
+                    except Exception:
+                        dbox_upds = []
                 self._app_updates = fp_upds + gh_upds + dbox_upds
                 apps_active = self._has_active_app_updates()
             except Exception as exc:

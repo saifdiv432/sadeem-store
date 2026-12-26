@@ -156,21 +156,64 @@ class DriversPage(Gtk.ScrolledWindow):
             sb_grp.add(sb_row)
             self._content_box.append(sb_grp)
 
-        # 2. NVIDIA Active / Inactive / Legacy State
-        if nv.get("has_gpu") and (nv.get("active") or nv.get("layered_inactive") or nv.get("unsupported")):
+        # 2. NVIDIA Prebuilt Image / Active / Inactive / Legacy State
+        if nv.get("has_gpu"):
             nv_grp = Adw.PreferencesGroup()
             gpu_label = ", ".join(nv.get("gpu_names") or ["NVIDIA GPU"])
+            rec_img = str(nv.get("recommended_image") or "")
+            img_tag = str(nv.get("current_image_tag") or "45")
+            has_nv_rows = False
+
+            if nv.get("can_switch_prebuilt") and rec_img:
+                sw_title = (
+                    t("drivers_nvidia_migrate_prebuilt_title", image=f"{rec_img}:{img_tag}")
+                    if nv.get("active")
+                    else t("drivers_nvidia_prebuilt_title", image=f"{rec_img}:{img_tag}")
+                )
+                sw_row = Adw.ActionRow(
+                    title=sw_title,
+                    subtitle=t("drivers_nvidia_prebuilt_desc", gpu=gpu_label),
+                )
+                sw_row.set_use_markup(False)
+                sw_row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["video-display-symbolic"])))
+                sw_btn = Gtk.Button(label=t("drivers_nvidia_switch_btn"))
+                sw_btn.add_css_class("sadeem-install-btn")
+                sw_btn.set_valign(Gtk.Align.CENTER)
+                layered_to_drop = list(nv.get("layered_pkgs") or [])
+                sw_btn.connect(
+                    "clicked",
+                    lambda _b, img=rec_img, tg=img_tag, drop=layered_to_drop: self._switch_sadeem_image(
+                        img, tg, drop
+                    ),
+                )
+                sw_row.add_suffix(sw_btn)
+                nv_grp.add(sw_row)
+                has_nv_rows = True
+
             if nv.get("active"):
-                nv_row = Adw.ActionRow(title=t("drivers_nvidia_active"), subtitle=gpu_label)
+                active_title = (
+                    t("drivers_nvidia_prebuilt_active", image=f"{nv.get('current_image_repo')}:{img_tag}")
+                    if nv.get("prebuilt_active")
+                    else t("drivers_nvidia_active")
+                )
+                nv_row = Adw.ActionRow(title=active_title, subtitle=gpu_label)
                 nv_row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["emblem-ok-symbolic"])))
-                rm_btn = Gtk.Button(label=t("drivers_uninstall_nvidia"))
+                rm_btn = Gtk.Button(
+                    label=t("drivers_nvidia_return_base_btn") if nv.get("prebuilt_active") else t("drivers_uninstall_nvidia")
+                )
                 rm_btn.add_css_class("sadeem-destructive-btn")
                 rm_btn.set_valign(Gtk.Align.CENTER)
-                rm_btn.connect(
-                    "clicked",
-                    lambda _b, pkgs=list(nv.get("layered_pkgs") or []): self._uninstall_nvidia(pkgs),
-                )
+                if nv.get("prebuilt_active"):
+                    rm_btn.connect("clicked", lambda _b, tg=img_tag: self._switch_sadeem_image("sadeem", tg, []))
+                else:
+                    rm_btn.connect(
+                        "clicked",
+                        lambda _b, pkgs=list(nv.get("layered_pkgs") or []): self._uninstall_nvidia(pkgs),
+                    )
                 nv_row.add_suffix(rm_btn)
+                nv_row.set_use_markup(False)
+                nv_grp.add(nv_row)
+                has_nv_rows = True
             elif nv.get("layered_inactive"):
                 nv_row = Adw.ActionRow(title=t("drivers_nvidia_inactive"), subtitle=gpu_label)
                 nv_row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["dialog-warning-symbolic"])))
@@ -179,12 +222,18 @@ class DriversPage(Gtk.ScrolledWindow):
                 fix_btn.set_valign(Gtk.Align.CENTER)
                 fix_btn.connect("clicked", lambda _b: self._fix_nvidia_kargs())
                 nv_row.add_suffix(fix_btn)
-            else:
+                nv_row.set_use_markup(False)
+                nv_grp.add(nv_row)
+                has_nv_rows = True
+            elif nv.get("unsupported"):
                 nv_row = Adw.ActionRow(title=t("drivers_nvidia_legacy"), subtitle=gpu_label)
                 nv_row.add_prefix(Gtk.Image.new_from_icon_name(safe_icon_name(["video-display-symbolic"])))
-            nv_row.set_use_markup(False)
-            nv_grp.add(nv_row)
-            self._content_box.append(nv_grp)
+                nv_row.set_use_markup(False)
+                nv_grp.add(nv_row)
+                has_nv_rows = True
+
+            if has_nv_rows:
+                self._content_box.append(nv_grp)
 
         # 3. Recommended Drivers
         if recs:
@@ -299,6 +348,21 @@ class DriversPage(Gtk.ScrolledWindow):
             action="update",
             backend="system",
             runner=self.backend.fix_nvidia_kargs,
+            on_done=self._on_driver_task_done,
+        )
+
+    def _switch_sadeem_image(self, target_image: str, image_tag: str, drop_layered: list[str]) -> None:
+        self.queue_mgr.enqueue(
+            app_id=f"sadeem-rebase-{target_image}",
+            title=t("drivers_nvidia_switch_btn"),
+            action="sys_update",
+            backend="system",
+            runner=lambda ctx: self.backend.switch_sadeem_image(
+                target_image,
+                ctx,
+                image_tag=image_tag,
+                uninstall_layered_pkgs=drop_layered,
+            ),
             on_done=self._on_driver_task_done,
         )
 
