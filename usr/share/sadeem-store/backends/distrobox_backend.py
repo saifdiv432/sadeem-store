@@ -102,6 +102,65 @@ def validate_container_name(name: str) -> str:
     return name.strip()
 
 
+def ensure_exported_desktop_wm_class(
+    container_name: str,
+    export_app: str,
+    desktop_dir: Optional[str] = None,
+) -> int:
+    """Ensure distrobox-exported host .desktop files carry StartupWMClass for GNOME/Wayland icon matching."""
+    apps_dir = os.path.abspath(os.path.expanduser(desktop_dir or "~/.local/share/applications"))
+    if not os.path.isdir(apps_dir):
+        return 0
+    prefix = f"{container_name}-"
+    base_hint = os.path.basename(str(export_app or "").strip())
+    if base_hint.endswith(".desktop"):
+        base_hint = base_hint[:-8]
+    fixed = 0
+    try:
+        entries = sorted(os.listdir(apps_dir))
+    except OSError:
+        return 0
+    for fn in entries:
+        if not fn.startswith(prefix) or not fn.endswith(".desktop"):
+            continue
+        orig_stem = fn[len(prefix):-8]
+        if base_hint and orig_stem.lower() != base_hint.lower() and base_hint.lower() not in orig_stem.lower():
+            continue
+        fp = os.path.join(apps_dir, fn)
+        if not os.path.isfile(fp):
+            continue
+        try:
+            with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        in_main = False
+        has_wm = False
+        insert_idx = len(lines)
+        for idx, raw in enumerate(lines):
+            s = raw.strip()
+            if s.startswith("[") and s.endswith("]"):
+                if s == "[Desktop Entry]":
+                    in_main = True
+                    continue
+                if in_main:
+                    insert_idx = idx
+                    break
+            elif in_main and s.startswith("StartupWMClass=") and s.split("=", 1)[1].strip():
+                has_wm = True
+                break
+        if has_wm or not orig_stem:
+            continue
+        new_lines = lines[:insert_idx] + [f"StartupWMClass={orig_stem}"] + lines[insert_idx:]
+        try:
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write("\n".join(new_lines) + "\n")
+            fixed += 1
+        except OSError:
+            pass
+    return fixed
+
+
 class DistroboxBackend:
     """Manage Distrobox recipe installations, updates, exports, and removals."""
 
@@ -369,6 +428,9 @@ class DistroboxBackend:
             )
         if rc_exp != 0:
             task_ctx.log(f"Warning: distrobox-export returned {rc_exp}: {out_exp}")
+        else:
+            ensure_exported_desktop_wm_class(cname, "com.blackmagicdesign.resolve")
+            ensure_exported_desktop_wm_class(cname, export_app)
 
         state = self._load_state()
         state[app_id] = {
@@ -459,6 +521,8 @@ class DistroboxBackend:
         )
         if rc_exp != 0:
             task_ctx.log(f"Warning: distrobox-export for {export_app} returned {rc_exp}")
+        else:
+            ensure_exported_desktop_wm_class(cname, export_app)
 
         state = self._load_state()
         state[app_id] = {

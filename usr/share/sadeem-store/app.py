@@ -688,6 +688,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
                 self._installed_flatpaks = self.flatpak.list_installed()
                 self._installed_github = self.github.list_installed()
                 self._installed_distrobox = self.distrobox.list_installed()
+                try:
+                    self.github.sync_installed_desktop_entries(self.catalog_items)
+                except Exception:
+                    pass
                 if not self._closing:
                     GLib.idle_add(self._refresh_all_views)
 

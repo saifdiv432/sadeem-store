@@ -76,6 +76,216 @@ def _needs_electron_no_sandbox(app_dir: str) -> bool:
         return True
 
 
+_GENERIC_DESKTOP_STEMS = frozenset({"app", "application", "apprun", "default", "launcher", "main", "start"})
+
+
+def _parse_desktop_metadata(desktop_path: str) -> dict[str, str]:
+    """Parse [Desktop Entry] metadata (StartupWMClass, Icon, Name, stem) from a .desktop file."""
+    info: dict[str, str] = {
+        "startup_wm_class": "",
+        "desktop_stem": "",
+        "icon": "",
+        "name": "",
+        "no_display": "",
+    }
+    if not desktop_path or not os.path.isfile(desktop_path):
+        return info
+    base = os.path.basename(desktop_path)
+    if base.lower().endswith(".desktop"):
+        info["desktop_stem"] = base[:-8].strip()
+    try:
+        with open(desktop_path, "r", encoding="utf-8", errors="replace") as f:
+            in_main = False
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    if line == "[Desktop Entry]":
+                        in_main = True
+                        continue
+                    if in_main:
+                        break
+                    continue
+                if not in_main or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                if key == "StartupWMClass" and val and not info["startup_wm_class"]:
+                    info["startup_wm_class"] = val
+                elif key == "Icon" and val and not info["icon"]:
+                    info["icon"] = val
+                elif key == "Name" and val and not info["name"]:
+                    info["name"] = val
+                elif key == "NoDisplay" and not info["no_display"]:
+                    info["no_display"] = val.lower()
+    except OSError:
+        pass
+    return info
+
+
+def _pick_best_desktop_file(root_dir: str) -> Optional[str]:
+    """Return the shallowest visible *.desktop file inside root_dir."""
+    candidates: list[tuple[int, str, str]] = []
+    for r, _dirs, files in os.walk(root_dir):
+        rel = os.path.relpath(r, root_dir)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        for fn in sorted(files):
+            if fn.lower().endswith(".desktop"):
+                fp = os.path.join(r, fn)
+                if os.path.isfile(fp):
+                    candidates.append((depth, fn.lower(), fp))
+    candidates.sort()
+    fallback: Optional[str] = None
+    for _depth, _fn, fp in candidates:
+        meta = _parse_desktop_metadata(fp)
+        if meta.get("no_display") == "true":
+            if fallback is None:
+                fallback = fp
+            continue
+        return fp
+    return fallback
+
+
+def inspect_appimage_metadata(appimage_path: str) -> dict[str, str]:
+    """Selectively extract *.desktop from a Type-2 AppImage (without FUSE) and parse its metadata."""
+    empty = {"startup_wm_class": "", "desktop_stem": "", "icon": "", "name": "", "no_display": ""}
+    if not appimage_path or not os.path.isfile(appimage_path):
+        return empty
+    try:
+        with tempfile.TemporaryDirectory(prefix="sadeem-ai-meta-") as td:
+            subprocess.run(
+                [appimage_path, "--appimage-extract", "*.desktop"],
+                cwd=td,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=12,
+                check=False,
+            )
+            sq_root = os.path.join(td, "squashfs-root")
+            if not os.path.isdir(sq_root):
+                return empty
+            desk = _pick_best_desktop_file(sq_root)
+            if not desk:
+                return empty
+            return _parse_desktop_metadata(desk)
+    except Exception:
+        return empty
+
+
+def _safe_squashfs_relpath(raw_target: str) -> Optional[str]:
+    """Normalize a relative symlink target inside squashfs-root, rejecting escapes."""
+    if not raw_target:
+        return None
+    cleaned = raw_target.lstrip("/")
+    norm = os.path.normpath(cleaned)
+    if norm in ("", ".") or norm.startswith("..") or os.path.isabs(norm):
+        return None
+    return norm
+
+
+def extract_appimage_icon_bytes(appimage_path: str, icon_name: str = "") -> tuple[bytes, str]:
+    """Selectively extract icon bytes and extension (.svg/.png) from an AppImage, resolving symlinks."""
+    if not appimage_path or not os.path.isfile(appimage_path):
+        return b"", ""
+    patterns: list[str] = [".DirIcon"]
+    clean_icon = os.path.basename(str(icon_name or "").strip())
+    if clean_icon and "/" not in clean_icon and ".." not in clean_icon:
+        patterns.extend([
+            f"{clean_icon}.svg",
+            f"{clean_icon}.png",
+            f"usr/share/icons/hicolor/scalable/apps/{clean_icon}.svg",
+            f"usr/share/icons/hicolor/512x512/apps/{clean_icon}.png",
+            f"usr/share/icons/hicolor/256x256/apps/{clean_icon}.png",
+            f"usr/share/icons/hicolor/128x128/apps/{clean_icon}.png",
+        ])
+    try:
+        with tempfile.TemporaryDirectory(prefix="sadeem-ai-icon-") as td:
+            sq_root = os.path.join(td, "squashfs-root")
+            sq_root_real = os.path.realpath(sq_root)
+            for pat in patterns:
+                subprocess.run(
+                    [appimage_path, "--appimage-extract", pat],
+                    cwd=td,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=12,
+                    check=False,
+                )
+                cand = os.path.join(sq_root, pat)
+                if os.path.islink(cand):
+                    rel_target = _safe_squashfs_relpath(os.readlink(cand))
+                    if rel_target:
+                        subprocess.run(
+                            [appimage_path, "--appimage-extract", rel_target],
+                            cwd=td,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=12,
+                            check=False,
+                        )
+                        cand = os.path.join(sq_root, rel_target)
+                if os.path.isfile(cand):
+                    real_cand = os.path.realpath(cand)
+                    if not (real_cand == sq_root_real or real_cand.startswith(sq_root_real + os.sep)):
+                        continue
+                    with open(real_cand, "rb") as f:
+                        raw = f.read(4 * 1024 * 1024)
+                    if not raw:
+                        continue
+                    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                        return raw, ".png"
+                    if b"<svg" in raw[:1024].lower():
+                        return raw, ".svg"
+    except Exception:
+        pass
+    return b"", ""
+
+
+def inspect_extracted_desktop_metadata(root_dir: str, exec_path: str) -> dict[str, str]:
+    """Inspect embedded .desktop metadata from either an AppImage or an extracted archive directory."""
+    if exec_path and exec_path.lower().endswith(".appimage") and os.path.isfile(exec_path):
+        return inspect_appimage_metadata(exec_path)
+    if root_dir and os.path.isdir(root_dir):
+        desk = _pick_best_desktop_file(root_dir)
+        if desk:
+            return _parse_desktop_metadata(desk)
+    return {"startup_wm_class": "", "desktop_stem": "", "icon": "", "name": "", "no_display": ""}
+
+
+def resolve_startup_wm_class(app_entry: dict[str, Any], root_dir: str, exec_path: str) -> str:
+    """Resolve the accurate StartupWMClass for GNOME/Wayland taskbar icon matching.
+
+    Priority:
+      1. Upstream StartupWMClass from embedded .desktop inside AppImage or extracted archive
+      2. Upstream .desktop filename stem (Wayland xdg_toplevel app_id convention)
+      3. Curated catalog startup_wm_class
+      4. Executable basename for non-AppImage binaries
+    """
+    meta = inspect_extracted_desktop_metadata(root_dir, exec_path)
+    embedded_wm = str(meta.get("startup_wm_class") or "").strip()
+    if embedded_wm:
+        return embedded_wm
+
+    stem = str(meta.get("desktop_stem") or "").strip()
+    if stem and stem.lower() not in _GENERIC_DESKTOP_STEMS:
+        return stem
+
+    catalog_wm = str(app_entry.get("startup_wm_class") or "").strip()
+    if catalog_wm:
+        return catalog_wm
+
+    if exec_path and not exec_path.lower().endswith(".appimage"):
+        base = os.path.basename(exec_path).strip()
+        if base and base.lower() not in ("sadeem-launch.sh", "apprun", "run.sh"):
+            return base
+    return ""
+
+
 class GitHubBackend:
     """Install, update, and cleanly remove third-party apps from GitHub Releases in user space."""
 
@@ -420,6 +630,8 @@ class GitHubBackend:
         app_entry: dict[str, Any],
         exec_path: str,
         icon_value: str,
+        *,
+        resolved_wm_class: Optional[str] = None,
     ) -> str:
         app_id = str(app_entry["id"])
         if not validate_app_id(app_id):
@@ -484,7 +696,11 @@ class GitHubBackend:
                 "StartupNotify=true",
             ]
         )
-        wm_class = str(app_entry.get("startup_wm_class") or "").strip()
+        wm_class = (
+            str(resolved_wm_class).strip()
+            if resolved_wm_class is not None
+            else resolve_startup_wm_class(app_entry, app_dir, exec_path)
+        )
         if wm_class:
             lines.append(f"StartupWMClass={wm_class}")
         lines.append("")
@@ -583,6 +799,20 @@ class GitHubBackend:
                     return dest, dest
             except Exception:
                 pass
+
+        # Fallback 3: extract icon directly from an AppImage (.DirIcon / embedded icon)
+        for r, _dirs, files in os.walk(root_dir):
+            for fn in files:
+                if fn.lower().endswith(".appimage"):
+                    raw_icon, ext = extract_appimage_icon_bytes(os.path.join(r, fn), icon_hint)
+                    if raw_icon and ext in (".svg", ".png"):
+                        subdir = "scalable/apps" if ext == ".svg" else "128x128/apps"
+                        dest_dir = os.path.join(self.icons_dir, subdir)
+                        os.makedirs(dest_dir, exist_ok=True)
+                        dest = os.path.join(dest_dir, f"sadeem-store-{app_id}{ext}")
+                        atomic_write_bytes(dest, raw_icon, mode=0o644)
+                        return dest, dest
+                    break
 
         return icon_hint, ""
 
@@ -694,7 +924,10 @@ class GitHubBackend:
                     os.chmod(ex_found, 0o755)
 
             icon_value, icon_file = self._install_extracted_icon(app_install_dir, app_entry)
-            desktop_path = self._create_desktop_entry(app_entry, installed_exec, icon_value)
+            resolved_wm = resolve_startup_wm_class(app_entry, app_install_dir, installed_exec)
+            desktop_path = self._create_desktop_entry(
+                app_entry, installed_exec, icon_value, resolved_wm_class=resolved_wm
+            )
 
             # Optional post-install user dirs & Flatpak OCI remote (e.g., ArtCraft Launcher on atomic OS)
             for udir in app_entry.get("ensure_user_dirs") or []:
@@ -734,6 +967,8 @@ class GitHubBackend:
                 "exec_path": installed_exec,
                 "desktop_file": desktop_path,
                 "icon_file": icon_file,
+                "startup_wm_class": resolved_wm,
+                "wm_class_synced_sha256": dl_info["sha256"],
             }
             self._save_state(state)
 
@@ -791,6 +1026,97 @@ class GitHubBackend:
         if task_ctx is not None:
             task_ctx.log(f"Uninstalled {app_id}")
         return {"ok": True}
+
+    def sync_installed_desktop_entries(self, catalog_apps: Optional[list[dict[str, Any]]] = None) -> int:
+        """Silently repair StartupWMClass on already-installed third-party .desktop files.
+
+        Runs once per installed binary SHA-256 (cached in installed.json) so existing installs
+        immediately gain accurate GNOME Shell / Sadeem Bar window icon matching without redownloading.
+        """
+        state = self._load_state()
+        if not state:
+            return 0
+        cat_by_id = {str(a.get("id")): a for a in (catalog_apps or []) if isinstance(a, dict) and a.get("id")}
+        updated = 0
+        state_changed = False
+
+        for app_id, entry in state.items():
+            if not isinstance(entry, dict):
+                continue
+            exec_path = str(entry.get("exec_path") or "")
+            install_dir = str(entry.get("install_dir") or "")
+            desktop_file = str(
+                entry.get("desktop_file") or os.path.join(self.desktop_dir, f"sadeem-store-{app_id}.desktop")
+            )
+            if not exec_path or not os.path.isfile(exec_path) or not os.path.isfile(desktop_file):
+                continue
+            sha = str(entry.get("sha256") or "")
+            if sha and entry.get("wm_class_synced_sha256") == sha and entry.get("startup_wm_class"):
+                continue
+
+            app_entry = dict(cat_by_id.get(app_id) or {"id": app_id, "name": entry.get("name", app_id)})
+            resolved_wm = resolve_startup_wm_class(app_entry, install_dir or os.path.dirname(exec_path), exec_path)
+            if not resolved_wm:
+                if sha:
+                    entry["wm_class_synced_sha256"] = sha
+                    state_changed = True
+                continue
+
+            try:
+                with open(desktop_file, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                continue
+
+            replaced = False
+            changed_file = False
+            in_main = False
+            insert_idx = len(lines)
+            new_lines: list[str] = []
+            for ln in lines:
+                s = ln.strip()
+                if s.startswith("[") and s.endswith("]"):
+                    if s == "[Desktop Entry]":
+                        in_main = True
+                    elif in_main:
+                        in_main = False
+                        insert_idx = len(new_lines)
+                if in_main and ln.startswith("StartupWMClass="):
+                    cur_val = ln.split("=", 1)[1].strip()
+                    if cur_val != resolved_wm:
+                        changed_file = True
+                    new_lines.append(f"StartupWMClass={resolved_wm}")
+                    replaced = True
+                else:
+                    new_lines.append(ln)
+            if not replaced:
+                new_lines.insert(insert_idx, f"StartupWMClass={resolved_wm}")
+                changed_file = True
+
+            if changed_file:
+                atomic_write_text(desktop_file, "\n".join(new_lines) + "\n", mode=0o644)
+                updated += 1
+
+            entry["startup_wm_class"] = resolved_wm
+            if sha:
+                entry["wm_class_synced_sha256"] = sha
+            state_changed = True
+
+        if state_changed:
+            self._save_state(state)
+        if updated > 0 and shutil.which("update-desktop-database"):
+            try:
+                subprocess.run(
+                    ["update-desktop-database", self.desktop_dir],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                    check=False,
+                )
+            except Exception:
+                pass
+        return updated
 
     def launch_app(self, app_entry: dict[str, Any]) -> bool:
         app_id = str(app_entry.get("id", ""))

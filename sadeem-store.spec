@@ -1,5 +1,5 @@
 Name:           sadeem-store
-Version:        %{?pkg_version}%{!?pkg_version:1.2.5}
+Version:        %{?pkg_version}%{!?pkg_version:1.2.6}
 Release:        1
 Summary:        Sadeem Store — Modern Software Center for Sadeem OS (GTK4 + Libadwaita)
 License:        GPL-3.0-or-later
@@ -74,6 +74,11 @@ gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 %{_prefix}/lib/systemd/user/timers.target.wants/sadeem-store-check.timer
 
 %changelog
+* Sat Dec 26 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.2.6-1
+- Auto-detect upstream StartupWMClass from embedded AppImage and archive .desktop files (fixing missing taskbar/dock icons on Wayland/GNOME Shell for Antigravity, OpenCode, GNUTUX apps, and all external apps)
+- Extract AppImage .DirIcon/embedded icon as fallback and silently sync StartupWMClass for already-installed third-party desktop entries on startup
+- Guard distrobox-exported .desktop launchers with fallback StartupWMClass when omitted upstream
+
 * Thu Dec 24 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.1.6-1
 - Fix NVIDIA driver installation failing on fresh Silverblue installs by removing premature pre-reboot `akmods --force` invocation and clearing read-only rpm-ostree checks before driver transactions
 - Prevent non-fatal fwupdmgr failures from failing a succeeded rpm-ostree OS upgrade

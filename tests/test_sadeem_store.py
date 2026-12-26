@@ -2448,7 +2448,7 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
                 self.assertTrue(os.path.isfile(inst["icon_file"]))
                 with open(inst["desktop_file"], "r", encoding="utf-8") as df:
                     dtxt = df.read()
-                self.assertIn("StartupWMClass=Antigravity", dtxt)
+                self.assertIn("StartupWMClass=antigravity-app", dtxt)
                 self.assertIn(inst["icon_file"], dtxt)
 
                 # Simulate newer version published -> check_updates detects it
@@ -2503,7 +2503,7 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
                 self.assertTrue(str(ag.get("fallback_url") or "").endswith("Antigravity.AppImage"))
                 self.assertEqual(ag.get("binary_name"), "Antigravity.AppImage")
                 self.assertEqual(ag.get("embedded_icon"), "antigravity.svg")
-                self.assertEqual(ag.get("startup_wm_class"), "Antigravity")
+                self.assertEqual(ag.get("startup_wm_class"), "antigravity-app")
 
                 ac = db.get_app("artcraft-launcher")
                 self.assertIsNotNone(ac)
@@ -2729,6 +2729,137 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             drv.switch_sadeem_image("evil-image", _Ctx())
+
+    def test_v126_startup_wm_class_auto_detection_sync_and_distrobox_guard(self):
+        from backends.distrobox_backend import ensure_exported_desktop_wm_class
+        from backends.github_backend import (
+            extract_appimage_icon_bytes,
+            resolve_startup_wm_class,
+        )
+
+        # 1. Catalog entries carry accurate fallback StartupWMClass values
+        cat = load_catalog()
+        tp = {a["id"]: a for a in cat["third_party_apps"]}
+        self.assertEqual(tp["antigravity"]["startup_wm_class"], "antigravity-app")
+        self.assertEqual(tp["opencode"]["startup_wm_class"], "ai.opencode.desktop")
+        self.assertEqual(tp["misterDM"]["startup_wm_class"], "misterdownloadmanager")
+        self.assertEqual(tp["zapfast"]["startup_wm_class"], "zapfast")
+        self.assertEqual(tp["ventoy"]["startup_wm_class"], "VentoyGUI.x86_64")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 2. Fake AppImage script implementing --appimage-extract for .desktop + symlinked .DirIcon
+            app_dir = os.path.join(tmpdir, "apps", "demo-app")
+            os.makedirs(app_dir, exist_ok=True)
+            fake_ai = os.path.join(app_dir, "Demo.AppImage")
+            fake_script = (
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "os.makedirs('squashfs-root/usr/share/icons/hicolor/512x512/apps', exist_ok=True)\n"
+                "pat = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+                "if pat == '*.desktop':\n"
+                "    with open('squashfs-root/real-demo-app.desktop', 'w') as f:\n"
+                "        f.write('[Desktop Entry]\\nName=Demo\\nStartupWMClass=real-demo-wm\\nIcon=demo\\n')\n"
+                "elif pat == '.DirIcon':\n"
+                "    dst = 'squashfs-root/.DirIcon'\n"
+                "    if not os.path.lexists(dst):\n"
+                "        os.symlink('usr/share/icons/hicolor/512x512/apps/demo.png', dst)\n"
+                "elif pat.endswith('demo.png'):\n"
+                "    with open('squashfs-root/' + pat, 'wb') as f:\n"
+                "        f.write(b'\\x89PNG\\r\\n\\x1a\\nFAKEPNGDATA')\n"
+            )
+            with open(fake_ai, "w", encoding="utf-8") as f:
+                f.write(fake_script)
+            os.chmod(fake_ai, 0o755)
+
+            # Embedded StartupWMClass must override a wrong catalog guess
+            wm = resolve_startup_wm_class(
+                {"id": "demo-app", "startup_wm_class": "WrongGuess"},
+                app_dir,
+                fake_ai,
+            )
+            self.assertEqual(wm, "real-demo-wm")
+
+            # Symlinked .DirIcon extraction resolves target safely
+            raw_icon, ext = extract_appimage_icon_bytes(fake_ai, "demo")
+            self.assertEqual(ext, ".png")
+            self.assertTrue(raw_icon.startswith(b"\x89PNG\r\n\x1a\n"))
+
+            # 3. Extracted archive with .desktop omitting StartupWMClass uses desktop filename stem
+            tar_dir = os.path.join(tmpdir, "apps", "tar-app")
+            os.makedirs(tar_dir, exist_ok=True)
+            tar_bin = os.path.join(tar_dir, "tarapp")
+            with open(tar_bin, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            with open(os.path.join(tar_dir, "org.example.TarApp.desktop"), "w", encoding="utf-8") as f:
+                f.write("[Desktop Entry]\nName=TarApp\nExec=tarapp\n")
+            self.assertEqual(
+                resolve_startup_wm_class({"id": "tar-app"}, tar_dir, tar_bin),
+                "org.example.TarApp",
+            )
+
+            # 4. Archive without any .desktop falls back to catalog or executable basename
+            plain_dir = os.path.join(tmpdir, "apps", "plain-app")
+            os.makedirs(plain_dir, exist_ok=True)
+            plain_bin = os.path.join(plain_dir, "plain-tool")
+            with open(plain_bin, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+            self.assertEqual(
+                resolve_startup_wm_class({"id": "plain-app"}, plain_dir, plain_bin),
+                "plain-tool",
+            )
+
+            # 5. sync_installed_desktop_entries repairs stale StartupWMClass once and caches sha256
+            db = StoreDB(os.path.join(tmpdir, "s.db"))
+            try:
+                base_dir = os.path.join(tmpdir, "store")
+                desk_dir = os.path.join(tmpdir, "applications")
+                icons_dir = os.path.join(tmpdir, "icons")
+                os.makedirs(desk_dir, exist_ok=True)
+                gh = GitHubBackend(db, base_dir=base_dir, desktop_dir=desk_dir, icons_dir=icons_dir)
+                desk_file = os.path.join(desk_dir, "sadeem-store-demo-app.desktop")
+                with open(desk_file, "w", encoding="utf-8") as f:
+                    f.write("[Desktop Entry]\nType=Application\nName=Demo\nStartupWMClass=WrongGuess\n")
+                gh._save_state({
+                    "demo-app": {
+                        "id": "demo-app",
+                        "name": "Demo",
+                        "version": "1.0",
+                        "sha256": "abc123",
+                        "install_dir": app_dir,
+                        "exec_path": fake_ai,
+                        "desktop_file": desk_file,
+                        "icon_file": "",
+                    }
+                })
+                changed = gh.sync_installed_desktop_entries([{"id": "demo-app", "startup_wm_class": "WrongGuess"}])
+                self.assertEqual(changed, 1)
+                with open(desk_file, "r", encoding="utf-8") as f:
+                    dtxt = f.read()
+                self.assertIn("StartupWMClass=real-demo-wm", dtxt)
+                self.assertNotIn("StartupWMClass=WrongGuess", dtxt)
+                # Second call is a cached no-op
+                self.assertEqual(gh.sync_installed_desktop_entries(), 0)
+            finally:
+                db.close()
+
+            # 6. Distrobox exported desktop guard injects StartupWMClass only when missing
+            dbox_dir = os.path.join(tmpdir, "dbox-apps")
+            os.makedirs(dbox_dir, exist_ok=True)
+            d_missing = os.path.join(dbox_dir, "sadeem-box-org.example.Tool.desktop")
+            with open(d_missing, "w", encoding="utf-8") as f:
+                f.write("[Desktop Entry]\nName=Tool\nExec=distrobox-enter\n\n[Desktop Action New]\nName=New\n")
+            d_existing = os.path.join(dbox_dir, "sadeem-box-code.desktop")
+            with open(d_existing, "w", encoding="utf-8") as f:
+                f.write("[Desktop Entry]\nName=Code\nStartupWMClass=Code\n")
+
+            self.assertEqual(ensure_exported_desktop_wm_class("sadeem-box", "org.example.Tool", dbox_dir), 1)
+            self.assertEqual(ensure_exported_desktop_wm_class("sadeem-box", "code", dbox_dir), 0)
+            with open(d_missing, "r", encoding="utf-8") as f:
+                mtxt = f.read()
+            self.assertIn("StartupWMClass=org.example.Tool", mtxt)
+            self.assertLess(mtxt.index("StartupWMClass=org.example.Tool"), mtxt.index("[Desktop Action New]"))
+            with open(d_existing, "r", encoding="utf-8") as f:
+                self.assertIn("StartupWMClass=Code", f.read())
 
 
 if __name__ == "__main__":

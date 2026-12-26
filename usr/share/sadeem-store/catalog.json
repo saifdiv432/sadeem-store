@@ -285,6 +285,7 @@
       "system_binary": "/usr/bin/misterdownloadmanager",
       "desktop_id": "misterdownloadmanager",
       "desktop_categories": "Network;FileTransfer;",
+      "startup_wm_class": "misterdownloadmanager",
       "version": "0.5.2",
       "license": "MIT",
       "developer": "anefzaoui",
@@ -316,6 +317,7 @@
       "system_binary": "/usr/bin/zapfast",
       "desktop_id": "zapfast",
       "desktop_categories": "Network;InstantMessaging;Chat;",
+      "startup_wm_class": "zapfast",
       "version": "0.21.3",
       "license": "MIT",
       "developer": "crmne",
@@ -397,7 +399,7 @@
       "binary_name": "Antigravity.AppImage",
       "desktop_id": "antigravity",
       "desktop_categories": "Development;IDE;",
-      "startup_wm_class": "Antigravity",
+      "startup_wm_class": "antigravity-app",
       "keywords": [
         "antigravity",
         "google",
@@ -596,7 +598,7 @@
       "binary_name": "opencode.AppImage",
       "desktop_id": "opencode",
       "desktop_categories": "Development;IDE;",
-      "startup_wm_class": "OpenCode",
+      "startup_wm_class": "ai.opencode.desktop",
       "keywords": [
         "opencode",
         "ai",
@@ -677,6 +679,7 @@
       "binary_name": "VentoyGUI.x86_64",
       "desktop_id": "ventoy",
       "desktop_categories": "System;Utility;",
+      "startup_wm_class": "VentoyGUI.x86_64",
       "keywords": [
         "ventoy",
         "usb",
