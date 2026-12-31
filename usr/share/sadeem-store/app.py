@@ -143,7 +143,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application) -> None:
         super().__init__(application=app, title=t("app_title"))
         self.set_default_size(1220, 780)
-        self.set_size_request(760, 540)
+        self.set_size_request(360, 480)
 
         _setup_icon_theme()
         ensure_css_loaded()
@@ -234,6 +234,10 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
     def _build_ui(self) -> None:
         self._split = Adw.NavigationSplitView()
         self._toast_overlay.set_child(self._split)
+        if hasattr(Adw, "Breakpoint"):
+            bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 720sp"))
+            bp.add_setter(self._split, "collapsed", True)
+            self.add_breakpoint(bp)
 
         sidebar_toolbar = Adw.ToolbarView()
         sb_header = Adw.HeaderBar()
@@ -295,7 +299,7 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         self._search_entry = Gtk.SearchEntry()
         self._search_entry.set_placeholder_text(t("search_placeholder"))
         self._search_entry.set_hexpand(True)
-        self._search_entry.set_size_request(340, -1)
+        self._search_entry.set_size_request(200, -1)
         self._search_entry.connect("search-changed", self._on_search_changed)
         search_box.append(self._search_entry)
 
@@ -465,6 +469,13 @@ class SadeemStoreWindow(Adw.ApplicationWindow):
         trig = Gtk.ShortcutTrigger.parse_string("<Control>k")
         act = Gtk.CallbackAction.new(lambda *_a: (self._focus_search(), True)[1])
         ctrl.add_shortcut(Gtk.Shortcut.new(trig, act))
+        for accel in ("<Control>q", "<Control>w"):
+            ctrl.add_shortcut(
+                Gtk.Shortcut.new(
+                    Gtk.ShortcutTrigger.parse_string(accel),
+                    Gtk.CallbackAction.new(lambda *_a: (self.close(), True)[1]),
+                )
+            )
         self.add_controller(ctrl)
 
     def _focus_search(self) -> None:

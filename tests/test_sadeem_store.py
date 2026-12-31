@@ -1784,8 +1784,12 @@ class TestPhase1CriticalFixes(unittest.TestCase):
 
         task = QueueTask(task_id="sys-fw", app_id="sadeem-os-image", title="OS", action="sys_update", backend="system")
         ctx = TaskContext(task, lambda _t: None)
+        # Default OS upgrade must NOT silently flash BIOS/firmware
+        res_os_only = sb.run_system_upgrade(ctx)
+        self.assertTrue(res_os_only.get("ok"))
+        # Explicit firmware opt-in still runs fwupdmgr and propagates authorization errors
         with self.assertRaises(RuntimeError):
-            sb.run_system_upgrade(ctx)
+            sb.run_system_upgrade(ctx, include_firmware=True)
 
     def test_polkit_fwupd_rules_and_detached_notification(self):
         from backends.system_backend import send_store_notification

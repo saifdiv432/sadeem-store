@@ -725,7 +725,7 @@ class SystemBackend:
             "checked": True,
         }
 
-    def run_system_upgrade(self, task_ctx: Any) -> dict[str, Any]:
+    def run_system_upgrade(self, task_ctx: Any, *, include_firmware: bool = False) -> dict[str, Any]:
         """Execute `rpm-ostree upgrade` via PTY for live \\r/\\n progress (no pkexec)."""
         self._wait_or_cancel_readonly_transaction(max_wait_sec=4.0)
         guard = self.check_conflict_guard()
@@ -815,7 +815,7 @@ class SystemBackend:
 
         reboot_needed = self.has_pending_reboot() or ("changes queued for next boot" in out.lower())
 
-        if self.has_fwupdmgr() and not task_ctx.is_cancelled():
+        if include_firmware and self.has_fwupdmgr() and not task_ctx.is_cancelled():
             task_ctx.set_progress(max(tracker.fraction, 0.97), message=t("updates_stage_firmware"))
             task_ctx.log(t("updates_stage_firmware"))
             if self._cmd_runner is not None:
