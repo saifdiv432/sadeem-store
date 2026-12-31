@@ -2861,6 +2861,41 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
             with open(d_existing, "r", encoding="utf-8") as f:
                 self.assertIn("StartupWMClass=Code", f.read())
 
+    def test_check_background_cli_flattens_catalog_and_runs_update_check(self):
+        import app as app_mod
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            captured_cat_items: list[dict] = []
+            captured_kwargs: dict = {}
+
+            def fake_run_bg(self_sb, *, flatpak_lister=None, extra_app_lister=None, check_firmware=False, notifier=None):
+                captured_kwargs["check_firmware"] = check_firmware
+                self.assertIsNotNone(flatpak_lister)
+                self.assertIsNotNone(extra_app_lister)
+                fp_res = flatpak_lister()
+                gh_res = extra_app_lister()
+                return {"notified": False, "fp": fp_res, "gh": gh_res}
+
+            def fake_gh_check(self_gh, cat_items, *, force_refresh=False):
+                captured_cat_items.extend(cat_items)
+                return []
+
+            with (
+                unittest.mock.patch.object(app_mod, "StoreDB", lambda: StoreDB(os.path.join(tmpdir, "bg.db"))),
+                unittest.mock.patch.object(app_mod.SystemBackend, "run_background_update_check", fake_run_bg),
+                unittest.mock.patch.object(app_mod.FlatpakBackend, "list_updates", return_value=[]),
+                unittest.mock.patch.object(app_mod.GitHubBackend, "check_updates", fake_gh_check),
+            ):
+                rc = app_mod.main(["sadeem-store", "--check-background"])
+
+            self.assertEqual(rc, 0)
+            self.assertTrue(captured_kwargs.get("check_firmware"))
+            self.assertGreater(len(captured_cat_items), 0)
+            gh_items = [a for a in captured_cat_items if a.get("backend") == "github"]
+            self.assertGreater(len(gh_items), 0)
+            for item in gh_items:
+                self.assertIsInstance(item.get("metadata"), dict)
+
 
 if __name__ == "__main__":
     unittest.main()

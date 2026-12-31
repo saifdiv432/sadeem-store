@@ -58,30 +58,38 @@ def load_catalog(path: str = CATALOG_PATH) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str, Any]]:
-    """Load catalog.json entries into SQLite FTS5 cache and resolve local AppStream icons."""
+def flatten_catalog_apps(catalog: dict[str, Any]) -> list[dict[str, Any]]:
+    """Flatten all catalog groups into normalized app dicts with populated metadata."""
     items: list[dict[str, Any]] = []
+    if not isinstance(catalog, dict):
+        return items
     for key in ("sadeem_apps", "third_party_apps", "distrobox_apps", "flathub_picks"):
         group = catalog.get(key) or []
-        if isinstance(group, list):
-            for entry in group:
-                if not isinstance(entry, dict) or not entry.get("id"):
-                    continue
-                item = dict(entry)
-                meta = dict(item.get("metadata") or {})
-                for extra_k in EXTRA_METADATA_KEYS:
-                    if extra_k in item and item[extra_k] not in (None, ""):
-                        meta[extra_k] = item[extra_k]
-                item["metadata"] = meta
+        if not isinstance(group, list):
+            continue
+        for entry in group:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            item = dict(entry)
+            meta = dict(item.get("metadata") or {})
+            for extra_k in EXTRA_METADATA_KEYS:
+                if extra_k in item and item[extra_k] not in (None, ""):
+                    meta[extra_k] = item[extra_k]
+            item["metadata"] = meta
+            items.append(item)
+    return items
 
-                if item.get("backend") == "flatpak":
-                    as_icon = resolve_local_appstream_icon(str(item["id"]))
-                    if as_icon:
-                        item["icon"] = as_icon
-                    if not item.get("icon_url"):
-                        item["icon_url"] = f"{FLATHUB_ICON_BASE}/{item['id']}.png"
 
-                items.append(item)
+def seed_catalog_into_db(db: StoreDB, catalog: dict[str, Any]) -> list[dict[str, Any]]:
+    """Load catalog.json entries into SQLite FTS5 cache and resolve local AppStream icons."""
+    items = flatten_catalog_apps(catalog)
+    for item in items:
+        if item.get("backend") == "flatpak":
+            as_icon = resolve_local_appstream_icon(str(item["id"]))
+            if as_icon:
+                item["icon"] = as_icon
+            if not item.get("icon_url"):
+                item["icon_url"] = f"{FLATHUB_ICON_BASE}/{item['id']}.png"
     if items:
         fp_src = json.dumps(catalog, sort_keys=True, ensure_ascii=False).encode("utf-8")
         cat_fp = "v2:" + hashlib.sha256(fp_src).hexdigest()[:16]
