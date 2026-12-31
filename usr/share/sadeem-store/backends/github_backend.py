@@ -64,18 +64,6 @@ def _sh_single_quote(val: str) -> str:
     return "'" + str(val).replace("'", "'\"'\"'") + "'"
 
 
-def _needs_electron_no_sandbox(app_dir: str) -> bool:
-    """Return True if an extracted Electron app has a non-SUID chrome-sandbox helper."""
-    sb = os.path.join(app_dir, "chrome-sandbox")
-    if not os.path.isfile(sb):
-        return False
-    try:
-        st = os.stat(sb)
-        return not (st.st_uid == 0 and bool(st.st_mode & 0o4000))
-    except OSError:
-        return True
-
-
 _GENERIC_DESKTOP_STEMS = frozenset({"app", "application", "apprun", "default", "launcher", "main", "start"})
 
 
@@ -580,7 +568,7 @@ class GitHubBackend:
         app_name: str,
         desktop_path: str,
     ) -> str:
-        """Create a universal launcher wrapper with CWD, FUSE2 fallback, Electron sandbox fix, and App Doctor."""
+        """Create a universal launcher wrapper with CWD, FUSE2 fallback, and App Doctor."""
         wrapper_path = os.path.join(app_install_dir, "sadeem-launch.sh")
         q_dir = _sh_single_quote(app_install_dir)
         q_bin = _sh_single_quote(exec_path)
@@ -595,24 +583,13 @@ class GitHubBackend:
             if is_appimage
             else ""
         )
-        sandbox_block = (
-            "EXTRA_ARGS=\"\"\n"
-            "if [ -f \"./chrome-sandbox\" ] && [ ! -u \"./chrome-sandbox\" ]; then\n"
-            "    EXTRA_ARGS=\"--no-sandbox\"\n"
-            "fi\n"
-        )
         script = (
             "#!/bin/sh\n"
             f"cd {q_dir} || true\n"
             f"{fuse_block}"
-            f"{sandbox_block}"
             "LOGF=$(mktemp /tmp/sadeem-app-err.XXXXXX 2>/dev/null || echo /tmp/sadeem-app-err.log)\n"
             "T0=$(date +%s)\n"
-            "if [ -n \"$EXTRA_ARGS\" ]; then\n"
-            f"    {q_bin} \"$EXTRA_ARGS\" \"$@\" 2>\"$LOGF\"\n"
-            "else\n"
-            f"    {q_bin} \"$@\" 2>\"$LOGF\"\n"
-            "fi\n"
+            f"{q_bin} \"$@\" 2>\"$LOGF\"\n"
             "RC=$?\n"
             "T1=$(date +%s)\n"
             "if [ \"$RC\" -ne 0 ] && [ $((T1 - T0)) -le 5 ] && [ -x /usr/bin/sadeem-app-doctor ]; then\n"
@@ -1140,8 +1117,6 @@ class GitHubBackend:
                 if exec_path.lower().endswith(".appimage") and not _has_fuse2():
                     env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
                 cmd = [exec_path]
-                if _needs_electron_no_sandbox(app_dir):
-                    cmd.append("--no-sandbox")
             subprocess.Popen(
                 cmd,
                 cwd=app_dir if os.path.isdir(app_dir) else None,

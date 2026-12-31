@@ -2626,7 +2626,7 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
                     wtxt = wfp.read()
                 self.assertIn("APPIMAGE_EXTRACT_AND_RUN=1", wtxt)
                 self.assertIn("sadeem-app-doctor", wtxt)
-                self.assertIn("chrome-sandbox", wtxt)
+                self.assertNotIn("--no-sandbox", wtxt)
                 self.assertIn(f'Exec="{wrapper_path}" %U', dtxt)
                 self.assertIn(f"Path={app_dir}", dtxt)
                 self.assertIn("@accent_bg_color", SADEEM_STORE_CSS)
@@ -2895,6 +2895,73 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
             self.assertGreater(len(gh_items), 0)
             for item in gh_items:
                 self.assertIsInstance(item.get("metadata"), dict)
+
+    def test_electron_launch_wrapper_and_launch_app_never_auto_add_no_sandbox(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = StoreDB(os.path.join(tmpdir, "s.db"))
+            try:
+                base_dir = os.path.join(tmpdir, "base")
+                desk_dir = os.path.join(tmpdir, "applications")
+                icons_dir = os.path.join(tmpdir, "icons")
+                os.makedirs(desk_dir, exist_ok=True)
+                gh = GitHubBackend(db, base_dir=base_dir, desktop_dir=desk_dir, icons_dir=icons_dir)
+
+                app_dir = os.path.join(base_dir, "apps", "electron-demo")
+                os.makedirs(app_dir, exist_ok=True)
+                args_log = os.path.join(tmpdir, "args.txt")
+                bin_path = os.path.join(app_dir, "electron-demo")
+                with open(bin_path, "w", encoding="utf-8") as f:
+                    f.write(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args_log}'\nexit 0\n")
+                os.chmod(bin_path, 0o755)
+
+                # Non-SUID chrome-sandbox (standard in extracted Electron tarballs)
+                sb_path = os.path.join(app_dir, "chrome-sandbox")
+                with open(sb_path, "wb") as f:
+                    f.write(b"\x7fELF")
+                os.chmod(sb_path, 0o755)
+
+                dpath = gh._create_desktop_entry(
+                    {"id": "electron-demo", "name": "Electron Demo"},
+                    bin_path,
+                    "electron-demo",
+                )
+                wrapper_path = os.path.join(app_dir, "sadeem-launch.sh")
+                with open(wrapper_path, "r", encoding="utf-8") as wf:
+                    wtxt = wf.read()
+                self.assertNotIn("--no-sandbox", wtxt)
+                self.assertNotIn("chrome-sandbox", wtxt)
+
+                # Actually execute generated wrapper and verify --no-sandbox is NOT passed
+                res = subprocess.run([wrapper_path, "--version"], capture_output=True, text=True, check=False)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                with open(args_log, "r", encoding="utf-8") as af:
+                    passed_args = af.read().splitlines()
+                self.assertNotIn("--no-sandbox", passed_args)
+                self.assertEqual(passed_args, ["--version"])
+
+                # Also test launch_app() fallback when wrapper is absent: must NOT inject --no-sandbox
+                os.remove(wrapper_path)
+                gh._save_state({
+                    "electron-demo": {
+                        "id": "electron-demo",
+                        "name": "Electron Demo",
+                        "version": "1.0.0",
+                        "install_dir": app_dir,
+                        "exec_path": bin_path,
+                        "desktop_file": dpath,
+                        "icon_file": "",
+                    }
+                })
+                launched_cmds = []
+                with unittest.mock.patch(
+                    "backends.github_backend.subprocess.Popen",
+                    side_effect=lambda cmd, **_kw: launched_cmds.append(list(cmd)),
+                ):
+                    self.assertTrue(gh.launch_app({"id": "electron-demo"}))
+                self.assertEqual(len(launched_cmds), 1)
+                self.assertNotIn("--no-sandbox", launched_cmds[0])
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":
