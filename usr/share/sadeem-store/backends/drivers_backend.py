@@ -19,7 +19,15 @@ VALID_RPM_PKG_RE = re.compile(r"^[a-zA-Z0-9._+-]+$")
 INTEL_IPU6_DEVICE_IDS = {"9a19", "465d", "a75d", "7d19", "4e19", "645d", "8a19", "1919"}
 FINGERPRINT_VIDS = {"06cb", "27c6", "138a", "04f3", "1c7a", "2808"}
 DEDICATED_FINGERPRINT_VIDS = {"138a", "1c7a", "2808"}
+SADEEM_MOK_CERT_PATH = "/etc/pki/akmods/certs/sadeem-mok.der"
 MOK_CERT_PATH = "/etc/pki/akmods/certs/public_key.der"
+
+
+def resolve_mok_cert_path() -> str:
+    """Return the pre-shipped permanent Sadeem MOK certificate if present, else default akmods path."""
+    if os.path.exists(SADEEM_MOK_CERT_PATH):
+        return SADEEM_MOK_CERT_PATH
+    return MOK_CERT_PATH
 SADEEM_IMAGE_REGISTRY_PREFIX = "ghcr.io/saifdiv432/"
 SADEEM_BASE_IMAGE_NAME = "sadeem"
 SADEEM_NVIDIA_IMAGE_NAME = "sadeem-nvidia"
@@ -213,8 +221,9 @@ class DriversBackend:
             res = self._run_sync(["mokutil", "--sb-state"], 6)
             if "secureboot enabled" in (res.stdout or "").lower():
                 sb_enabled = True
-                if os.path.exists(MOK_CERT_PATH):
-                    test_res = self._run_sync(["mokutil", "--test-key", MOK_CERT_PATH], 6)
+                cert_path = resolve_mok_cert_path()
+                if os.path.exists(cert_path):
+                    test_res = self._run_sync(["mokutil", "--test-key", cert_path], 6)
                     if test_res.returncode != 0:
                         needs_enrollment = True
                 else:
@@ -735,7 +744,11 @@ class DriversBackend:
         if rc_k != 0:
             raise RuntimeError(f"rpm-ostree kargs failed ({rc_k}): {out_k.splitlines()[-1] if out_k else ''}")
 
-        if shutil.which("akmods"):
+        if os.path.exists("/run/ostree-booted"):
+            task_ctx.log(
+                "Atomic OS detected (/usr is read-only): NVIDIA kernel modules are prebuilt into the image or compiled during rpm-ostree transactions. Skipping local akmods --force."
+            )
+        elif shutil.which("akmods"):
             rc_ak, out_ak = self._streaming_runner(
                 ["pkexec", "akmods", "--force"],
                 on_line=task_ctx.log,
@@ -831,7 +844,8 @@ class DriversBackend:
         if not all(32 <= ord(ch) <= 126 for ch in mok_password):
             raise ValueError("MOK password must contain only printable US-ASCII English characters/digits (UEFI MOK Manager requirement)")
 
-        if not os.path.exists(MOK_CERT_PATH):
+        cert_path = resolve_mok_cert_path()
+        if not os.path.exists(cert_path):
             task_ctx.log("Generating akmods Secure Boot signing key...")
             rc_gen, out_gen = self._streaming_runner(
                 ["pkexec", "kmodgenca", "-a"],
@@ -840,11 +854,12 @@ class DriversBackend:
             )
             if rc_gen != 0:
                 raise RuntimeError(f"kmodgenca failed ({rc_gen}): {out_gen.splitlines()[-1] if out_gen else ''}")
+            cert_path = MOK_CERT_PATH
 
-        task_ctx.log("Importing MOK key via mokutil...")
+        task_ctx.log(f"Importing MOK key ({cert_path}) via mokutil...")
         maker = popen_fn or subprocess.Popen
         proc = maker(
-            ["pkexec", "mokutil", "--import", MOK_CERT_PATH],
+            ["pkexec", "mokutil", "--import", cert_path],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

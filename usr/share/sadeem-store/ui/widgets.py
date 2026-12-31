@@ -27,13 +27,13 @@ EMBEDDED_ICONS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..
 
 SADEEM_STORE_CSS = """
 .sadeem-gradient-badge {
-    background: linear-gradient(135deg, #7a1c33 0%, #115e59 100%);
+    background: linear-gradient(135deg, @accent_bg_color 0%, #115e59 100%);
     border: 2px solid rgba(203, 213, 225, 0.45);
     border-radius: 9999px;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
 }
 .sadeem-gradient-badge image {
-    color: #ffffff;
+    color: @accent_fg_color;
 }
 .sadeem-header-title {
     font-size: 22px;
@@ -44,10 +44,10 @@ SADEEM_STORE_CSS = """
     opacity: 0.82;
 }
 .sadeem-hero-card {
-    background: linear-gradient(135deg, #7a1c33 0%, #4b1530 48%, #115e59 100%);
-    border-radius: 16px;
+    background: linear-gradient(135deg, @accent_bg_color 0%, shade(@accent_bg_color, 0.72) 48%, #115e59 100%);
+    border-radius: 14px;
     padding: 20px 54px;
-    color: #ffffff;
+    color: @accent_fg_color;
     box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
 }
 .sadeem-hero-slide-0 {
@@ -103,9 +103,9 @@ SADEEM_STORE_CSS = """
 }
 .sadeem-hero-btn {
     background-color: #ffffff;
-    color: #7a1c33;
+    color: @accent_color;
     font-weight: 700;
-    border-radius: 9999px;
+    border-radius: 10px;
     padding: 8px 18px;
 }
 .sadeem-hero-btn:hover {
