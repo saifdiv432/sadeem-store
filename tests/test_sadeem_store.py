@@ -2968,5 +2968,112 @@ class TestPhase2ReliabilityNetworkSearch(unittest.TestCase):
                 db.close()
 
 
+class TestPhaseB3FlatpakProgress(unittest.TestCase):
+    def test_install_and_update_omit_noninteractive_and_keep_y(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "b3_args.db"))
+            try:
+                fp = FlatpakBackend(db)
+                recorded: list[list[str]] = []
+
+                def _fake_run(argv, _ctx, **_kw):
+                    recorded.append(list(argv))
+                    return 0, "ok"
+
+                task = QueueTask(
+                    task_id="t-b3",
+                    app_id="org.example.App",
+                    title="App",
+                    action="install",
+                    backend="flatpak",
+                )
+                ctx = TaskContext(task, lambda _t: None)
+                with unittest.mock.patch.object(fp, "_run_flatpak_task", side_effect=_fake_run):
+                    fp.install_app("org.example.App", ctx)
+                    fp.update_app("org.example.App", ctx)
+                    fp.update_app(None, ctx)
+
+                self.assertEqual(recorded[0], ["flatpak", "install", "-y", "flathub", "org.example.App"])
+                self.assertEqual(recorded[1], ["flatpak", "update", "-y", "org.example.App"])
+                self.assertEqual(recorded[2], ["flatpak", "update", "-y"])
+                for cmd in recorded:
+                    self.assertIn("-y", cmd)
+                    self.assertNotIn("--noninteractive", cmd)
+            finally:
+                db.close()
+
+    def test_ansi_osc_stripping_monotonic_nm_progress_and_10hz_throttle(self):
+        from backends.flatpak_backend import FlatpakProgressTracker
+        from utils import strip_terminal_escapes
+
+        raw = "\x1b]9;4;1;42\x07\x1b]0;flatpak\x1b\\\x1b[1;32mInstalling 2/4… 40%  3.5 MB/s\x1b[0m"
+        cleaned = strip_terminal_escapes(raw)
+        self.assertEqual(cleaned, "Installing 2/4… 40%  3.5 MB/s")
+        self.assertNotIn("\x1b", cleaned)
+
+        tracker = FlatpakProgressTracker()
+        stream_lines = [
+            "\x1b]9;4;1;20\x07Installing 1/4… 20% 2.0 MB/s",
+            "\x1b]9;4;1;100\x07Installing 1/4… 100% 3.0 MB/s",
+            "\x1b]9;4;1;5\x07Installing 2/4… 5% 3.5 MB/s",
+            "\x1b]9;4;1;50\x07Installing 2/4… 50% 4.0 MB/s",
+            "\x1b]9;4;1;10\x07Installing 3/4… 10% 4.2 MB/s",
+            "\x1b]9;4;1;80\x07Installing 4/4… 80% 5.0 MB/s",
+            "\x1b]9;4;1;100\x07Installing 4/4… 100% 5.0 MB/s",
+        ]
+        seen_progress: list[float] = []
+        for ln in stream_lines:
+            c, ov, _spd, _sc = tracker.feed(ln)
+            self.assertNotIn("\x1b", c)
+            self.assertIsNotNone(ov)
+            seen_progress.append(ov)
+        # Strictly non-decreasing across 1/4 -> 2/4 -> 3/4 -> 4/4 (never jumps backward!)
+        for prev, curr in zip(seen_progress, seen_progress[1:]):
+            self.assertGreaterEqual(curr, prev, f"Progress moved backward: {seen_progress}")
+        self.assertAlmostEqual(seen_progress[0], 0.05, places=3)
+        self.assertAlmostEqual(seen_progress[1], 0.25, places=3)
+        self.assertAlmostEqual(seen_progress[2], 0.2625, places=3)
+        self.assertAlmostEqual(seen_progress[3], 0.375, places=3)
+        self.assertAlmostEqual(seen_progress[4], 0.525, places=3)
+        self.assertAlmostEqual(seen_progress[5], 0.95, places=3)
+
+        # PTY burst of 80 rapid CR progress updates over ~0.35s should throttle UI emits (~10/s)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StoreDB(os.path.join(tmp, "b3_pty.db"))
+            try:
+                fp = FlatpakBackend(db)
+                task = QueueTask(
+                    task_id="t-b3-pty",
+                    app_id="org.example.BigApp",
+                    title="BigApp",
+                    action="install",
+                    backend="flatpak",
+                )
+                emitted_progress: list[float] = []
+                ctx = TaskContext(task, lambda t_obj: emitted_progress.append(t_obj.progress))
+                script = (
+                    "import sys, time\n"
+                    "for step in (1, 2):\n"
+                    "    for pct in range(0, 101, 2):\n"
+                    "        sys.stdout.write(f'\\x1b]9;4;1;{pct}\\x07Installing {step}/2... {pct}% 4.2 MB/s\\r')\n"
+                    "        sys.stdout.flush()\n"
+                    "        time.sleep(0.004)\n"
+                    "sys.stdout.write('Installation complete.\\n')\n"
+                    "sys.stdout.flush()\n"
+                )
+                rc, _out = fp._run_flatpak_task([sys.executable, "-c", script], ctx, ui_min_interval=0.10)
+                self.assertEqual(rc, 0)
+                self.assertEqual(task.progress, 1.0)
+                # 102 CR frames in ~0.4s -> should emit far fewer than 102 UI callbacks (<= 25)
+                self.assertLess(len(emitted_progress), 25, f"UI not throttled: {len(emitted_progress)} emits")
+                self.assertGreaterEqual(len(emitted_progress), 3)
+                for prev, curr in zip(emitted_progress, emitted_progress[1:]):
+                    self.assertGreaterEqual(curr, prev, f"UI progress went backward: {emitted_progress}")
+                for log_ln in task.logs:
+                    self.assertNotIn("\x1b", log_ln)
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

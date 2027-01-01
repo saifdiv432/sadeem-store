@@ -335,8 +335,24 @@ def run_streaming_command(
     return rc, "\n".join(lines)
 
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_OSC_ESCAPE_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)")
+_DCS_ESCAPE_RE = re.compile(r"\x1b[PX^_][^\x1b]*(?:\x1b\\|$)")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ESC_2BYTE_RE = re.compile(r"\x1b[@-Z\\-_]")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _CR_LF_DELIM_RE = re.compile(r"(\r\n|\n|\r)")
+
+
+def strip_terminal_escapes(text: str) -> str:
+    """Strip ANSI CSI, OSC (e.g. progress/title), DCS, 2-byte ESC, and control chars."""
+    if not text:
+        return ""
+    s = _OSC_ESCAPE_RE.sub("", text)
+    s = _DCS_ESCAPE_RE.sub("", s)
+    s = _ANSI_ESCAPE_RE.sub("", s)
+    s = _ESC_2BYTE_RE.sub("", s)
+    s = _CTRL_CHARS_RE.sub("", s)
+    return s
 
 
 def run_pty_streaming_command(
@@ -419,8 +435,7 @@ def run_pty_streaming_command(
             if not chunk:
                 break
             raw_text = chunk.decode("utf-8", errors="replace")
-            clean_text = _ANSI_ESCAPE_RE.sub("", raw_text)
-            stream_buf += clean_text
+            stream_buf += raw_text
 
             pos = 0
             for m in _CR_LF_DELIM_RE.finditer(stream_buf):
@@ -428,7 +443,7 @@ def run_pty_streaming_command(
                 delim = m.group(1)
                 pos = m.end()
                 is_cr = delim == "\r"
-                cleaned = seg.strip()
+                cleaned = strip_terminal_escapes(seg).strip()
                 if cleaned:
                     if (
                         (not is_cr)
@@ -440,17 +455,19 @@ def run_pty_streaming_command(
                         on_line(cleaned, is_cr)
             stream_buf = stream_buf[pos:]
 
-            if stream_buf and any(
-                s in stream_buf for s in ("Fetching", "layers needed", "chunks needed", "%", "...")
+            preview = strip_terminal_escapes(stream_buf).strip()
+            if preview and any(
+                s in preview for s in ("Fetching", "layers needed", "chunks needed", "%", "...")
             ):
                 if on_line is not None:
-                    on_line(stream_buf.strip(), True)
+                    on_line(preview, True)
 
         if stream_buf.strip():
-            cleaned = stream_buf.strip()
-            lines.append(cleaned)
-            if on_line is not None:
-                on_line(cleaned, False)
+            cleaned = strip_terminal_escapes(stream_buf).strip()
+            if cleaned:
+                lines.append(cleaned)
+                if on_line is not None:
+                    on_line(cleaned, False)
 
     reader = threading.Thread(target=_read_stream, daemon=True)
     reader.start()

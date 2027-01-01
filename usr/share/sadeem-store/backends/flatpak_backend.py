@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -22,6 +23,7 @@ from utils import (
     run_command_with_network_retry,
     run_pty_streaming_command,
     run_streaming_command,
+    strip_terminal_escapes,
     validate_app_id,
     wait_for_network_recovery,
 )
@@ -100,6 +102,11 @@ CATEGORY_MAP = {
 _PCT_RE = re.compile(r"(\d{1,3})\s*%")
 _SPEED_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(kB|KB|MB|GB|B)/s", re.IGNORECASE)
 _SIZE_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*(B|kB|KB|MB|MiB|GB|GiB|TB)", re.IGNORECASE)
+_STEP_ACTION_RE = re.compile(
+    r"(?:\b(?:installing|updating|downloading|uninstalling|fetching)\s+|^\s*)(\d{1,3})\s*/\s*(\d{1,3})(?=[…\.\s\u2026]|$)",
+    re.IGNORECASE,
+)
+_UI_PROGRESS_MIN_INTERVAL = 0.10  # ~10 updates/sec max
 
 
 def parse_size_to_bytes(text: str) -> int:
@@ -123,19 +130,35 @@ def parse_size_to_bytes(text: str) -> int:
     return int(val * mult)
 
 
+def parse_flatpak_step_fraction(line: str) -> Optional[tuple[int, int]]:
+    """Extract (current_step, total_steps) from flatpak output like 'Installing 2/4… 40%'."""
+    if not line:
+        return None
+    clean = strip_terminal_escapes(line).strip()
+    m = _STEP_ACTION_RE.search(clean)
+    if not m:
+        return None
+    cur = int(m.group(1))
+    total = int(m.group(2))
+    if 1 <= cur <= total <= 500:
+        return cur, total
+    return None
+
+
 def parse_flatpak_progress_line(line: str) -> tuple[Optional[float], Optional[float]]:
     """Extract (progress_fraction, speed_mbps) from a flatpak CLI output line."""
     if not line:
         return None, None
+    clean = strip_terminal_escapes(line)
     frac: Optional[float] = None
     speed_mbps: Optional[float] = None
 
-    m_pct = _PCT_RE.search(line)
+    m_pct = _PCT_RE.search(clean)
     if m_pct:
         pct = max(0, min(100, int(m_pct.group(1))))
         frac = pct / 100.0
 
-    m_spd = _SPEED_RE.search(line)
+    m_spd = _SPEED_RE.search(clean)
     if m_spd:
         val = float(m_spd.group(1).replace(",", "."))
         unit = m_spd.group(2).lower()
@@ -149,6 +172,67 @@ def parse_flatpak_progress_line(line: str) -> tuple[Optional[float], Optional[fl
             speed_mbps = val * 1024.0
 
     return frac, speed_mbps
+
+
+class FlatpakProgressTracker:
+    """Computes strictly monotonic overall progress across multi-step N/M Flatpak operations."""
+
+    def __init__(self) -> None:
+        self.current_step: int = 0
+        self.total_steps: int = 0
+        self.max_progress: float = 0.0
+        self.seen_pct: bool = False
+        self.fallback_steps: int = 0
+        self.last_speed_mbps: Optional[float] = None
+
+    def feed(self, raw_line: str) -> tuple[str, Optional[float], Optional[float], bool]:
+        """Return (clean_line, overall_monotonic_progress, speed_mbps, step_changed)."""
+        clean = strip_terminal_escapes(raw_line or "").strip()
+        if not clean:
+            return "", None, None, False
+
+        step_changed = False
+        step = parse_flatpak_step_fraction(clean)
+        if step is not None:
+            cur, total = step
+            if total > self.total_steps:
+                self.total_steps = total
+            if cur > self.current_step:
+                self.current_step = cur
+                step_changed = True
+            elif self.current_step == 0:
+                self.current_step = cur
+                step_changed = True
+
+        frac, speed = parse_flatpak_progress_line(clean)
+        if speed is not None:
+            self.last_speed_mbps = speed
+
+        overall: Optional[float] = None
+        if self.total_steps >= 1 and self.current_step >= 1:
+            if frac is not None:
+                self.seen_pct = True
+                overall = ((self.current_step - 1) + frac) / float(self.total_steps)
+            elif step_changed:
+                overall = (self.current_step - 1) / float(self.total_steps)
+        elif frac is not None:
+            self.seen_pct = True
+            overall = frac
+        elif not self.seen_pct:
+            low = clean.lower()
+            if low.startswith(("updating ", "installing ", "downloading ", "uninstalling ")):
+                self.fallback_steps += 1
+                overall = min(0.92, 0.14 * self.fallback_steps)
+
+        if overall is not None:
+            clamped = max(0.0, min(0.99, overall))
+            if clamped < self.max_progress:
+                clamped = self.max_progress
+            else:
+                self.max_progress = clamped
+            overall = clamped
+
+        return clean, overall, speed, step_changed
 
 
 def parse_flatpak_permissions(raw_text: str) -> tuple[str, list[dict[str, str]]]:
@@ -875,35 +959,76 @@ class FlatpakBackend:
                 raise
             return []
 
-    def _run_flatpak_task(self, argv: list[str], task_ctx: Any) -> tuple[int, str]:
+    def _run_flatpak_task(
+        self,
+        argv: list[str],
+        task_ctx: Any,
+        *,
+        ui_min_interval: float = _UI_PROGRESS_MIN_INTERVAL,
+    ) -> tuple[int, str]:
         def _run_once(_attempt: int) -> tuple[int, str]:
-            step_state = {"steps": 0, "seen_pct": False, "last_cr": False}
+            tracker = FlatpakProgressTracker()
+            last_cr = False
+            last_ui_emit = 0.0
+            pending_emit = False
+
+            def _apply_silent(clean: str, replace_prev: bool, overall: Optional[float], speed: Optional[float]) -> None:
+                task_obj = getattr(task_ctx, "task", None)
+                if task_obj is not None:
+                    task_obj.append_log(clean, replace_last=replace_prev)
+                    if overall is not None:
+                        task_obj.progress = max(task_obj.progress, min(1.0, float(overall)))
+                    if speed is not None:
+                        task_obj.speed_mbps = max(0.0, float(speed))
+                else:
+                    try:
+                        task_ctx.log(clean, replace_last=replace_prev)
+                    except TypeError:
+                        task_ctx.log(clean)
+                    if overall is not None or speed is not None:
+                        task_ctx.set_progress(overall, speed_mbps=speed)
 
             def _on_line(line: str, is_cr: bool = False) -> None:
-                clean = (line or "").strip()
+                nonlocal last_cr, last_ui_emit, pending_emit
+                clean, overall, speed, step_changed = tracker.feed(line)
                 if not clean:
                     return
-                replace_prev = bool(is_cr and step_state["last_cr"])
-                step_state["last_cr"] = is_cr
-                try:
-                    task_ctx.log(clean, replace_last=replace_prev)
-                except TypeError:
-                    task_ctx.log(clean)
-                frac, speed = parse_flatpak_progress_line(clean)
-                if frac is not None or speed is not None:
-                    if frac is not None:
-                        step_state["seen_pct"] = True
-                    task_ctx.set_progress(frac, speed_mbps=speed)
-                elif not step_state["seen_pct"]:
-                    low = clean.lower()
-                    if low.startswith(("updating ", "installing ", "downloading ", "uninstalling ")):
-                        step_state["steps"] += 1
-                        est = min(0.92, 0.14 * step_state["steps"])
-                        task_ctx.set_progress(est)
+                replace_prev = bool(is_cr and last_cr)
+                last_cr = is_cr
+
+                now = time.monotonic()
+                should_emit = (not is_cr) or step_changed or (now - last_ui_emit >= ui_min_interval)
+
+                if should_emit:
+                    task_obj = getattr(task_ctx, "task", None)
+                    if task_obj is not None:
+                        # Update fields once, then emit a single coalesced UI notification
+                        task_obj.append_log(clean, replace_last=replace_prev)
+                        if overall is not None:
+                            task_obj.progress = max(task_obj.progress, min(1.0, float(overall)))
+                        if speed is not None:
+                            task_obj.speed_mbps = max(0.0, float(speed))
+                        notify_fn = getattr(task_ctx, "_notify_fn", None)
+                        if callable(notify_fn):
+                            notify_fn(task_obj)
+                    else:
+                        try:
+                            task_ctx.log(clean, replace_last=replace_prev)
+                        except TypeError:
+                            task_ctx.log(clean)
+                        if overall is not None or speed is not None:
+                            task_ctx.set_progress(overall, speed_mbps=speed)
+                    last_ui_emit = now
+                    pending_emit = False
+                else:
+                    _apply_silent(clean, replace_prev, overall, speed)
+                    pending_emit = True
 
             rc, out = run_pty_streaming_command(argv, on_line=_on_line, cancel_event=task_ctx.cancel_event)
             if rc == 0:
-                task_ctx.set_progress(1.0)
+                task_ctx.set_progress(1.0, speed_mbps=tracker.last_speed_mbps)
+            elif pending_emit:
+                task_ctx.set_progress(tracker.max_progress, speed_mbps=tracker.last_speed_mbps)
             return rc, out
 
         def _on_retry(attempt: int, max_attempts: int, delay: float) -> None:
@@ -928,7 +1053,7 @@ class FlatpakBackend:
         if not validate_app_id(app_id) or not validate_app_id(remote):
             raise ValueError(f"Invalid Flatpak identifier: {app_id!r}")
         rc, out = self._run_flatpak_task(
-            ["flatpak", "install", "-y", "--noninteractive", remote, app_id],
+            ["flatpak", "install", "-y", remote, app_id],
             task_ctx,
         )
         if rc != 0:
@@ -936,7 +1061,7 @@ class FlatpakBackend:
         return {"ok": True}
 
     def update_app(self, app_id: Optional[str], task_ctx: Any) -> dict[str, Any]:
-        argv = ["flatpak", "update", "-y", "--noninteractive"]
+        argv = ["flatpak", "update", "-y"]
         if app_id:
             if not validate_app_id(app_id):
                 raise ValueError(f"Invalid Flatpak identifier: {app_id!r}")
